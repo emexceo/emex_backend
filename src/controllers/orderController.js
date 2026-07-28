@@ -1,16 +1,17 @@
-const asyncHandler = require('express-async-handler');
-const Order = require('../models/Order');
-const MenuItem = require('../models/MenuItem');
-const Vendor = require('../models/Vendor');
-const Rider = require('../models/Rider');
-const { getRoadDistanceKm } = require('../utils/geo');
-const { calculateDeliveryFee, calculateServiceFee } = require('../utils/fee');
-const { verifyTransaction } = require('../services/korapayService');
+const asyncHandler = require("express-async-handler");
+const Order = require("../models/Order");
+const MenuItem = require("../models/MenuItem");
+const Vendor = require("../models/Vendor");
+const Rider = require("../models/Rider");
+const { getRoadDistanceKm } = require("../utils/geo");
+const { calculateDeliveryFee, calculateServiceFee } = require("../utils/fee");
+const { verifyTransaction } = require("../services/korapayService");
+const generatePickupCode = require("../utils/pickup");
 
 // Emits a real-time event to everyone in an order's room (see src/sockets/index.js)
 const emitOrderUpdate = (req, order) => {
-  const io = req.app.get('io');
-  if (io) io.to(`order:${order._id}`).emit('order:update', order);
+  const io = req.app.get("io");
+  if (io) io.to(`order:${order._id}`).emit("order:update", order);
 };
 
 // Rebuilds items + prices from the DB — never trust client-supplied prices.
@@ -38,7 +39,11 @@ async function priceItems(vendor, items) {
       const choice = group?.choices.find((c) => c.name === sel.choiceName);
       if (choice) {
         unitPrice += choice.priceModifier;
-        selectedOptions.push({ groupName: sel.groupName, choiceName: choice.name, priceModifier: choice.priceModifier });
+        selectedOptions.push({
+          groupName: sel.groupName,
+          choiceName: choice.name,
+          priceModifier: choice.priceModifier,
+        });
       }
     });
 
@@ -62,15 +67,17 @@ async function priceItems(vendor, items) {
 // Computes road distance from the vendor's stored location to the
 // customer's submitted coords. Pickup orders have no distance/delivery fee.
 async function priceDistance({ orderType, vendor, coords }) {
-  if (orderType !== 'delivery') return null;
+  if (orderType !== "delivery") return null;
 
   if (!coords?.lat || !coords?.lng) {
-    const err = new Error('Delivery coordinates are required for delivery orders');
+    const err = new Error(
+      "Delivery coordinates are required for delivery orders",
+    );
     err.statusCode = 400;
     throw err;
   }
   if (!vendor.location?.coordinates) {
-    const err = new Error('Vendor location is not configured');
+    const err = new Error("Vendor location is not configured");
     err.statusCode = 500;
     throw err;
   }
@@ -83,7 +90,9 @@ async function priceDistance({ orderType, vendor, coords }) {
     coords.lng,
   );
   if (!isRoadDistance) {
-    console.warn(`Order pricing fell back to straight-line distance for vendor ${vendor._id}`);
+    console.warn(
+      `Order pricing fell back to straight-line distance for vendor ${vendor._id}`,
+    );
   }
   return distanceKm;
 }
@@ -97,11 +106,11 @@ const getOrderQuote = asyncHandler(async (req, res) => {
   const vendor = await Vendor.findById(vendorId);
   if (!vendor || !vendor.isApproved) {
     res.status(404);
-    throw new Error('Vendor not found');
+    throw new Error("Vendor not found");
   }
   if (!items || items.length === 0) {
     res.status(400);
-    throw new Error('Order must contain at least one item');
+    throw new Error("Order must contain at least one item");
   }
 
   let itemsTotal, orderItems;
@@ -137,19 +146,25 @@ const getOrderQuote = asyncHandler(async (req, res) => {
 // @access Private (customer)
 const placeOrder = asyncHandler(async (req, res) => {
   const { vendorId, items, orderType, deliveryAddress, payment } = req.body;
+  let pickUpCode;
+  let coords;
+
+  if (orderType !== "pickup") {
+    ({ coords } = deliveryAddress);
+  }
 
   const vendor = await Vendor.findById(vendorId);
   if (!vendor || !vendor.isApproved) {
     res.status(404);
-    throw new Error('Vendor not found');
+    throw new Error("Vendor not found");
   }
   if (!vendor.isOpen) {
     res.status(400);
-    throw new Error('This vendor is currently closed');
+    throw new Error("This vendor is currently closed");
   }
   if (!items || items.length === 0) {
     res.status(400);
-    throw new Error('Order must contain at least one item');
+    throw new Error("Order must contain at least one item");
   }
 
   let itemsTotal, orderItems;
@@ -163,7 +178,7 @@ const placeOrder = asyncHandler(async (req, res) => {
 
   let distanceKm;
   try {
-    distanceKm = await priceDistance({ orderType, vendor, deliveryAddress });
+    distanceKm = await priceDistance({ orderType, vendor, coords });
   } catch (err) {
     res.status(err.statusCode || 400);
     throw err;
@@ -174,21 +189,29 @@ const placeOrder = asyncHandler(async (req, res) => {
   const discount = 0;
   const total = itemsTotal + deliveryFee + serviceFee - discount;
 
-  // --- Payment ---
-  const method = payment?.method || 'cash_on_delivery';
-  let paymentDoc = { method, status: 'pending' };
+  if (orderType === "pickup") {
+    pickUpCode = generatePickupCode(7);
+  }
 
-  if (method === 'korapay') {
+  // --- Payment ---
+  const method = payment?.provider || "cash_on_delivery";
+  let paymentDoc = { method, status: "pending" };
+
+  if (method === "korapay") {
     if (!payment?.reference) {
       res.status(400);
-      throw new Error('A payment reference is required for this payment method');
+      throw new Error(
+        "A payment reference is required for this payment method",
+      );
     }
 
     // A reference should only ever back one order.
-    const alreadyUsed = await Order.findOne({ 'payment.reference': payment.reference });
+    const alreadyUsed = await Order.findOne({
+      "payment.reference": payment.reference,
+    });
     if (alreadyUsed) {
       res.status(409);
-      throw new Error('This payment reference has already been used');
+      throw new Error("This payment reference has already been used");
     }
 
     let verified;
@@ -196,24 +219,29 @@ const placeOrder = asyncHandler(async (req, res) => {
       verified = await verifyTransaction(payment.reference);
     } catch (err) {
       res.status(502);
-      throw new Error('Could not verify payment with Korapay. Please try again shortly.');
+      throw new Error(
+        "Could not verify payment with Korapay. Please try again shortly.",
+      );
     }
 
     // Small tolerance for rounding differences.
     const amountMatches = Math.abs(verified.amount - total) < 1;
 
-    if (verified.status === 'success' && !amountMatches) {
+    if (verified.status === "success" && !amountMatches) {
       // Paid, but not the right amount — don't silently accept it.
       res.status(400);
-      throw new Error('The amount paid does not match the order total. Please contact support.');
+      throw new Error(
+        "The amount paid does not match the order total. Please contact support.",
+      );
     }
 
     paymentDoc = {
-      method: 'korapay',
-      status: verified.status === 'success' && amountMatches ? 'paid' : 'pending',
+      method: "korapay",
+      status:
+        verified.status === "success" && amountMatches ? "paid" : "pending",
       reference: payment.reference,
       amount: total,
-      currency: verified.currency || 'NGN',
+      currency: verified.currency || "NGN",
     };
   }
 
@@ -225,14 +253,16 @@ const placeOrder = asyncHandler(async (req, res) => {
     deliveryAddress,
     pricing: { itemsTotal, deliveryFee, serviceFee, discount, total },
     payment: paymentDoc,
-    status: 'pending',
-    statusHistory: [{ status: 'pending', changedAt: new Date() }],
+    status: "pending",
+    statusHistory: [{ status: "pending", changedAt: new Date() }],
+    pickupcode: pickUpCode,
+    delivery: orderType === "pickup" ? false : true,
   });
 
   emitOrderUpdate(req, order);
   // Notify the vendor's dashboard room of a new incoming order
-  const io = req.app.get('io');
-  if (io) io.to(`vendor:${vendor._id}`).emit('order:new', order);
+  const io = req.app.get("io");
+  if (io) io.to(`vendor:${vendor._id}`).emit("order:new", order);
 
   res.status(201).json({ success: true, data: order });
 });
@@ -241,7 +271,9 @@ const placeOrder = asyncHandler(async (req, res) => {
 // @route  GET /api/orders/my
 // @access Private (customer)
 const getMyOrders = asyncHandler(async (req, res) => {
-  const orders = await Order.find({ customer: req.user._id }).sort('-createdAt');
+  const orders = await Order.find({ customer: req.user._id }).sort(
+    "-createdAt",
+  );
   res.json({ success: true, count: orders.length, data: orders });
 });
 
@@ -252,12 +284,14 @@ const getVendorOrders = asyncHandler(async (req, res) => {
   const vendor = await Vendor.findOne({ owner: req.user._id });
   if (!vendor) {
     res.status(404);
-    throw new Error('Vendor profile not found');
+    throw new Error("Vendor profile not found");
   }
   const query = { vendor: vendor._id };
   if (req.query.status) query.status = req.query.status;
 
-  const orders = await Order.find(query).sort('-createdAt').populate('customer', 'name phone');
+  const orders = await Order.find(query)
+    .sort("-createdAt")
+    .populate("customer", "name phone");
   res.json({ success: true, count: orders.length, data: orders });
 });
 
@@ -268,12 +302,15 @@ const getRiderOrders = asyncHandler(async (req, res) => {
   const rider = await Rider.findOne({ user: req.user._id });
   if (!rider) {
     res.status(404);
-    throw new Error('Rider profile not found');
+    throw new Error("Rider profile not found");
   }
-  const orders = await Order.find({ rider: rider._id, status: { $ne: 'delivered' } })
-    .sort('-createdAt')
-    .populate('vendor', 'businessName address location')
-    .populate('customer', 'name phone');
+  const orders = await Order.find({
+    rider: rider._id,
+    status: { $ne: "delivered" },
+  })
+    .sort("-createdAt")
+    .populate("vendor", "businessName address location")
+    .populate("customer", "name phone");
   res.json({ success: true, count: orders.length, data: orders });
 });
 
@@ -282,13 +319,16 @@ const getRiderOrders = asyncHandler(async (req, res) => {
 // @access Private
 const getOrderById = asyncHandler(async (req, res) => {
   const order = await Order.findById(req.params.id)
-    .populate('vendor', 'businessName address location contactPhone')
-    .populate('customer', 'name phone')
-    .populate({ path: 'rider', populate: { path: 'user', select: 'name phone' } });
+    .populate("vendor", "businessName address location contactPhone")
+    .populate("customer", "name phone")
+    .populate({
+      path: "rider",
+      populate: { path: "user", select: "name phone" },
+    });
 
   if (!order) {
     res.status(404);
-    throw new Error('Order not found');
+    throw new Error("Order not found");
   }
 
   res.json({ success: true, data: order });
@@ -299,7 +339,7 @@ const getOrderById = asyncHandler(async (req, res) => {
 // @access Private (vendor)
 const updateOrderStatusByVendor = asyncHandler(async (req, res) => {
   const { status, note } = req.body;
-  const allowed = ['confirmed', 'preparing', 'ready_for_pickup', 'cancelled'];
+  const allowed = ["confirmed", "preparing", "ready_for_pickup", "cancelled"];
   if (!allowed.includes(status)) {
     res.status(400);
     throw new Error(`Vendor cannot set status to '${status}'`);
@@ -309,11 +349,12 @@ const updateOrderStatusByVendor = asyncHandler(async (req, res) => {
   const order = await Order.findOne({ _id: req.params.id, vendor: vendor._id });
   if (!order) {
     res.status(404);
-    throw new Error('Order not found');
+    throw new Error("Order not found");
   }
 
   order.pushStatus(status, note);
-  if (status === 'cancelled') order.cancelReason = note || 'Cancelled by vendor';
+  if (status === "cancelled")
+    order.cancelReason = note || "Cancelled by vendor";
   await order.save();
 
   emitOrderUpdate(req, order);
@@ -324,19 +365,23 @@ const updateOrderStatusByVendor = asyncHandler(async (req, res) => {
 // @route  POST /api/orders/:id/assign-rider
 // @access Private (vendor or admin)
 const assignRider = asyncHandler(async (req, res) => {
-  const order = await Order.findById(req.params.id).populate('vendor');
+  const order = await Order.findById(req.params.id).populate("vendor");
   if (!order) {
     res.status(404);
-    throw new Error('Order not found');
+    throw new Error("Order not found");
   }
-  if (order.status !== 'ready_for_pickup') {
+  if (order.status !== "ready_for_pickup") {
     res.status(400);
-    throw new Error('Order must be ready_for_pickup before assigning a rider');
+    throw new Error("Order must be ready_for_pickup before assigning a rider");
   }
 
   let rider;
   if (req.body.riderId) {
-    rider = await Rider.findOne({ _id: req.body.riderId, isAvailable: true, isApproved: true });
+    rider = await Rider.findOne({
+      _id: req.body.riderId,
+      isAvailable: true,
+      isApproved: true,
+    });
   } else {
     // Auto-assign nearest available rider to the vendor's location
     rider = await Rider.findOne({
@@ -352,11 +397,11 @@ const assignRider = asyncHandler(async (req, res) => {
 
   if (!rider) {
     res.status(404);
-    throw new Error('No available riders found');
+    throw new Error("No available riders found");
   }
 
   order.rider = rider._id;
-  order.pushStatus('rider_assigned');
+  order.pushStatus("rider_assigned");
   await order.save();
 
   rider.isAvailable = false;
@@ -364,8 +409,8 @@ const assignRider = asyncHandler(async (req, res) => {
   await rider.save();
 
   emitOrderUpdate(req, order);
-  const io = req.app.get('io');
-  if (io) io.to(`rider:${rider._id}`).emit('order:assigned', order);
+  const io = req.app.get("io");
+  if (io) io.to(`rider:${rider._id}`).emit("order:assigned", order);
 
   res.json({ success: true, data: order });
 });
@@ -375,7 +420,7 @@ const assignRider = asyncHandler(async (req, res) => {
 // @access Private (rider)
 const updateOrderStatusByRider = asyncHandler(async (req, res) => {
   const { status } = req.body;
-  const allowed = ['picked_up', 'on_the_way', 'delivered'];
+  const allowed = ["picked_up", "on_the_way", "delivered"];
   if (!allowed.includes(status)) {
     res.status(400);
     throw new Error(`Rider cannot set status to '${status}'`);
@@ -385,13 +430,14 @@ const updateOrderStatusByRider = asyncHandler(async (req, res) => {
   const order = await Order.findOne({ _id: req.params.id, rider: rider._id });
   if (!order) {
     res.status(404);
-    throw new Error('Order not found or not assigned to you');
+    throw new Error("Order not found or not assigned to you");
   }
 
   order.pushStatus(status);
-  if (status === 'delivered') {
+  if (status === "delivered") {
     order.deliveredAt = new Date();
-    if (order.payment.method === 'cash_on_delivery') order.payment.status = 'paid';
+    if (order.payment.method === "cash_on_delivery")
+      order.payment.status = "paid";
     rider.isAvailable = true;
     rider.currentOrder = null;
     rider.numDeliveries += 1;
@@ -407,18 +453,21 @@ const updateOrderStatusByRider = asyncHandler(async (req, res) => {
 // @route  PATCH /api/orders/:id/cancel
 // @access Private (customer)
 const cancelOrder = asyncHandler(async (req, res) => {
-  const order = await Order.findOne({ _id: req.params.id, customer: req.user._id });
+  const order = await Order.findOne({
+    _id: req.params.id,
+    customer: req.user._id,
+  });
   if (!order) {
     res.status(404);
-    throw new Error('Order not found');
+    throw new Error("Order not found");
   }
-  if (!['pending', 'confirmed'].includes(order.status)) {
+  if (!["pending", "confirmed"].includes(order.status)) {
     res.status(400);
-    throw new Error('Order can no longer be cancelled');
+    throw new Error("Order can no longer be cancelled");
   }
 
-  order.pushStatus('cancelled', req.body.reason);
-  order.cancelReason = req.body.reason || 'Cancelled by customer';
+  order.pushStatus("cancelled", req.body.reason);
+  order.cancelReason = req.body.reason || "Cancelled by customer";
   await order.save();
 
   emitOrderUpdate(req, order);

@@ -1,6 +1,6 @@
-const jwt = require('jsonwebtoken');
-const Rider = require('../models/Rider');
-const Order = require('../models/Order');
+const jwt = require("jsonwebtoken");
+const Rider = require("../models/Rider");
+const Order = require("../models/Order");
 
 /**
  * Real-time layer.
@@ -23,62 +23,109 @@ const initSockets = (io) => {
   // Authenticate every socket connection using the same JWT as REST
   io.use((socket, next) => {
     try {
-      const token = socket.handshake.auth?.token || socket.handshake.query?.token;
-      if (!token) return next(new Error('Authentication token missing'));
+      const token =
+        socket.handshake.auth?.token || socket.handshake.query?.token;
+      if (!token) return next(new Error("Authentication token missing"));
       const decoded = jwt.verify(token, process.env.JWT_SECRET);
       socket.user = decoded; // { id, role }
       next();
     } catch (err) {
-      next(new Error('Authentication failed'));
+      next(new Error("Authentication failed"));
     }
   });
 
-  io.on('connection', (socket) => {
+  io.on("connection", (socket) => {
     const { id: userId, role } = socket.user;
+    console.log(`User with ${socket.user.id} connected`);
 
     // Rider auto-joins their own notification room
-    if (role === 'rider') {
+    if (role === "rider") {
       Rider.findOne({ user: userId }).then((rider) => {
         if (rider) socket.join(`rider:${rider._id}`);
       });
     }
 
     // Vendor auto-joins their dashboard room
-    if (role === 'vendor') {
-      const Vendor = require('../models/Vendor');
+    if (role === "vendor") {
+      const Vendor = require("../models/Vendor");
       Vendor.findOne({ owner: userId }).then((vendor) => {
         if (vendor) socket.join(`vendor:${vendor._id}`);
       });
     }
 
     // Any participant explicitly watches an order (customer opens tracking screen)
-    socket.on('order:watch', async (orderId) => {
+    socket.on("order:watch", async (orderId) => {
+      console.log(`Watching this order ${orderId}`);
       socket.join(`order:${orderId}`);
     });
 
-    socket.on('order:unwatch', (orderId) => {
+    socket.on("order:unwatch", (orderId) => {
       socket.leave(`order:${orderId}`);
     });
 
+    socket.on("order:update-status", async ({ orderId, status }, callback) => {
+      try {
+        const order = await Order.findByIdAndUpdate(
+          orderId,
+          {
+            status,
+            updatedAt: new Date(),
+          },
+          {
+            new: true,
+          },
+        );
+
+        if (!order) {
+          return socket.emit("error", {
+            message: "Order not found",
+          });
+        }
+
+        // Notify everyone viewing this order
+        io.to(`order:${orderId}`).emit("order:update", order);
+
+        // Notify the vendor dashboard
+        io.to(`vendor:${order.vendor}`).emit("order:update", order);
+
+        // Respond to the requesting client
+        callback({
+          success: true,
+          order,
+        });
+      } catch (err) {
+        console.error(err);
+
+        socket.emit("error", {
+          message: "Unable to update order.",
+        });
+      }
+    });
+
     // Rider streams live GPS coordinates while an order is active
-    socket.on('rider:location:update', async ({ lng, lat }) => {
-      if (role !== 'rider' || typeof lng !== 'number' || typeof lat !== 'number') return;
+    socket.on("rider:location:update", async ({ lng, lat }) => {
+      if (
+        role !== "rider" ||
+        typeof lng !== "number" ||
+        typeof lat !== "number"
+      )
+        return;
 
       const rider = await Rider.findOneAndUpdate(
         { user: userId },
-        { currentLocation: { type: 'Point', coordinates: [lng, lat] } },
-        { new: true }
+        { currentLocation: { type: "Point", coordinates: [lng, lat] } },
+        { new: true },
       );
       if (!rider || !rider.currentOrder) return;
 
-      io.to(`order:${rider.currentOrder}`).emit('rider:location', {
+      io.to(`order:${rider.currentOrder}`).emit("rider:location", {
         orderId: rider.currentOrder,
         coordinates: [lng, lat],
         updatedAt: new Date(),
       });
     });
 
-    socket.on('disconnect', () => {
+    socket.on("disconnect", () => {
       // No-op for now; extend here to mark rider offline after prolonged disconnect if desired
     });
   });

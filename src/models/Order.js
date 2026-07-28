@@ -69,9 +69,9 @@ const orderSchema = new mongoose.Schema(
     },
 
     payment: {
-      method: { type: String, enum: ['card', 'cash_on_delivery', 'wallet'], default: 'cash_on_delivery' },
+      method: { type: String, enum: ['korapay', 'cash_on_delivery',], default: 'korapay' },
       status: { type: String, enum: ['pending', 'paid', 'failed', 'refunded'], default: 'pending' },
-      transactionRef: String,
+      reference: String,
     },
 
     status: { type: String, enum: ORDER_STATUSES, default: 'pending' },
@@ -81,6 +81,7 @@ const orderSchema = new mongoose.Schema(
     deliveredAt: Date,
     cancelReason: String,
     delivery: Boolean,
+    pickupcode: String,
   },
   { timestamps: true }
 );

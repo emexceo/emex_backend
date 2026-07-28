@@ -247,7 +247,6 @@ const uploadVendorCoverImage = asyncHandler(async (req, res) => {
 // @route  PATCH /api/vendors/:id/approve
 // @access Private (admin)
 const approveVendor = asyncHandler(async (req, res) => {
-  console.log(req.params.id)
   const vendor = await Vendor.findByIdAndUpdate(
     req.params.id,
     { isApproved: true },
