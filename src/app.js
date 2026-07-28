@@ -15,7 +15,7 @@ const korapayRoutes = require("./routes/webhookRoutes")
 const app = express();
 
 const allowedOrigins = (process.env.CLIENT_URLS || '').split(',').map((s) => s.trim()).filter(Boolean);
-app.use(cors({ origin: allowedOrigins.length ? allowedOrigins : '*', credentials: true }));
+app.use(cors({ origin: '*', credentials: true }));
 app.use(helmet());
 app.use(express.json());
 app.use(express.urlencoded({extended: false}));

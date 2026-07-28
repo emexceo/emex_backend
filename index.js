@@ -19,7 +19,7 @@ const start = async () => {
     .filter(Boolean);
   const io = new Server(server, {
     cors: {
-      origin: allowedOrigins.length ? allowedOrigins : "*",
+      origin: "*",
       credentials: true,
     },
   });
