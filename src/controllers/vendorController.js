@@ -5,20 +5,64 @@ const { geocodeAddress } = require('../utils/geocode');
 
 // @desc   Get vendors near a location, optionally filtered by type, sorted
 //         by distance (default) or by a recommendation score.
-// @route  GET /api/vendors?lng=..&lat=..&radiusKm=5&type=restaurant&sort=recommended
+// @route  GET /api/vendors?lng=..&lat=..&radiusKm=5&type=restaurant&sort=recommended&limit=8
 // @access Public
-const getVendors = async (req, res) => {
-  const { lat, lng, radius, type, search, sort } = req.query;
 
-  const hasCoords = lat && lng;
-  const radiusKm = Number(radius || 10);
+// Mirrors the frontend's TABS type values exactly — restaurant, lounge,
+// spot ("Local spot"), grocery, mall. Anything else is rejected rather than
+// silently passed into the Mongo filter.
+const VENDOR_TYPES = ['restaurant', 'lounge', 'spot', 'grocery', 'mall'];
+
+const DEFAULT_RADIUS_KM = 10;
+const MAX_RADIUS_KM = 50; // guards against someone passing radius=99999 and scanning the whole collection
+const DEFAULT_LIMIT = 8; // matches the frontend's ROW_SIZE — no point shipping more than one row ever renders
+const MAX_LIMIT = 50;
+
+// Escapes regex metacharacters in free-text search so a query like
+// "grill (" can't throw, and so someone can't slip in a pattern that's
+// expensive to evaluate (basic ReDoS hardening) or that matches everything.
+function escapeRegex(str) {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+const getVendors = async (req, res) => {
+  const { lat, lng, radius, type, search, sort, limit } = req.query;
+
+  // --- Validate inputs up front; bad input is a 400, not a silent fallback ---
+  if (type && !VENDOR_TYPES.includes(type)) {
+    return res.status(400).json({
+      message: `Invalid type "${type}". Must be one of: ${VENDOR_TYPES.join(', ')}.`,
+    });
+  }
+
+  const latNum = lat !== undefined ? Number(lat) : undefined;
+  const lngNum = lng !== undefined ? Number(lng) : undefined;
+  const hasCoords = lat !== undefined && lng !== undefined;
+
+  if (hasCoords && (!Number.isFinite(latNum) || !Number.isFinite(lngNum))) {
+    return res.status(400).json({ message: 'lat/lng must be valid numbers.' });
+  }
+  if (hasCoords && (Math.abs(latNum) > 90 || Math.abs(lngNum) > 180)) {
+    return res.status(400).json({ message: 'lat/lng out of range.' });
+  }
+
+  const radiusKm = Math.min(
+    Math.max(Number(radius) > 0 ? Number(radius) : DEFAULT_RADIUS_KM, 0.1),
+    MAX_RADIUS_KM
+  );
+
+  const limitNum = Math.min(
+    Math.max(Number(limit) > 0 ? Number(limit) : DEFAULT_LIMIT, 1),
+    MAX_LIMIT
+  );
+
   const sortMode = sort === 'recommended' ? 'recommended' : 'distance';
 
   // Non-geo filters, applied either inside the $geoNear stage's `query`
   // option or as a plain filter when there's no location to search from.
   const filters = {};
   if (type) filters.type = type;
-  if (search) filters.businessName = { $regex: search, $options: 'i' };
+  if (search) filters.businessName = { $regex: escapeRegex(search), $options: 'i' };
 
   let vendors;
 
@@ -28,7 +72,7 @@ const getVendors = async (req, res) => {
         $geoNear: {
           near: {
             type: 'Point',
-            coordinates: [Number(lng), Number(lat)],
+            coordinates: [lngNum, latNum],
           },
           distanceField: 'distanceMeters',
           maxDistance: radiusKm * 1000, // km → meters
@@ -77,12 +121,14 @@ const getVendors = async (req, res) => {
           },
         },
         { $sort: { recommendationScore: -1 } },
+        { $limit: limitNum },
         { $project: { distanceMeters: 0, recommendationScore: 0 } }
       );
     } else {
       pipeline.push(
-        { $project: { distanceMeters: 0 } },
-        { $sort: { distanceKm: 1 } }
+        { $sort: { distanceKm: 1 } },
+        { $limit: limitNum },
+        { $project: { distanceMeters: 0 } }
       );
     }
 
@@ -90,15 +136,12 @@ const getVendors = async (req, res) => {
   } else {
     // No coordinates — recommended just falls back to rating desc, distance
     // sort has nothing to sort by so it falls back to insertion order.
-    const query = Vendor.find(filters);
-    vendors = await (sortMode === 'recommended'
-      ? query.sort({ rating: -1 })
-      : query);
+    const query = Vendor.find(filters).limit(limitNum);
+    vendors = await (sortMode === 'recommended' ? query.sort({ rating: -1 }) : query);
   }
 
   res.json({ data: vendors });
 };
-
 
 // @desc   Get single vendor
 // @route  GET /api/vendors/:id
