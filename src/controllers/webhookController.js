@@ -86,8 +86,8 @@ const handleKorapayWebhook = async (req, res) => {
       order: null, // unknown at this point — link it manually if you can trace it back
       amount: charge.amount,
       currency: charge.currency || 'NGN',
-      method: event.payment, // no 'korapay' option in your enum yet — add one if you want this distinguished from generic card payments
-      status: event.status,
+      method: charge.payment, // no 'korapay' option in your enum yet — add one if you want this distinguished from generic card payments
+      status: charge.status,
       reference: charge.reference,
       confirmedAt: new Date(),
       metadata: {
@@ -96,6 +96,7 @@ const handleKorapayWebhook = async (req, res) => {
         insertedByWebhook: true, // flags that this bypassed the normal createTransaction path
       },
     });
+
   } catch (err) {
     console.error('Error processing Korapay webhook:', err);
   }

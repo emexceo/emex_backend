@@ -3,6 +3,7 @@ const Order = require("../models/Order");
 const MenuItem = require("../models/MenuItem");
 const Vendor = require("../models/Vendor");
 const Rider = require("../models/Rider");
+const Transaction = require("../models/Transaction");
 const { getRoadDistanceKm } = require("../utils/geo");
 const { calculateDeliveryFee, calculateServiceFee } = require("../utils/fee");
 const { verifyTransaction } = require("../services/korapayService");
@@ -245,26 +246,38 @@ const placeOrder = asyncHandler(async (req, res) => {
     };
   }
 
-  const order = await Order.create({
-    customer: req.user._id,
-    vendor: vendor._id,
-    orderType,
-    items: orderItems,
-    deliveryAddress,
-    pricing: { itemsTotal, deliveryFee, serviceFee, discount, total },
-    payment: paymentDoc,
-    status: "pending",
-    statusHistory: [{ status: "pending", changedAt: new Date() }],
-    pickupcode: pickUpCode,
-    delivery: orderType === "pickup" ? false : true,
+  let transaction = await Transaction.findOne({
+    reference: payment.reference,
   });
 
-  emitOrderUpdate(req, order);
-  // Notify the vendor's dashboard room of a new incoming order
-  const io = req.app.get("io");
-  if (io) io.to(`vendor:${vendor._id}`).emit("order:new", order);
+  if (transaction) {
+    const order = await Order.create({
+      customer: req.user._id,
+      vendor: vendor._id,
+      orderType,
+      items: orderItems,
+      deliveryAddress,
+      pricing: { itemsTotal, deliveryFee, serviceFee, discount, total },
+      payment: paymentDoc,
+      status: "pending",
+      statusHistory: [{ status: "pending", changedAt: new Date() }],
+      pickupcode: pickUpCode,
+      delivery: orderType === "pickup" ? false : true,
+    });
 
-  res.status(201).json({ success: true, data: order });
+    transaction.user = req.user._id
+    transaction.order = order._id
+    await transaction.save();
+
+    emitOrderUpdate(req, order);
+    // Notify the vendor's dashboard room of a new incoming order
+    const io = req.app.get("io");
+    if (io) io.to(`vendor:${vendor._id}`).emit("order:new", order);
+
+    return res.status(201).json({ success: true, data: order });
+  } else {
+    return res.status(404).json({success: false, message: "No payment found for order"})
+  }
 });
 
 // @desc   Get logged-in customer's orders
