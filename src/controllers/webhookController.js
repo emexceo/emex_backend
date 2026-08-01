@@ -80,28 +80,14 @@ const handleKorapayWebhook = async (req, res) => {
       return;
     }
 
-    // Korapay echoes back the customer's email in most charge payloads —
-    // used to resolve the required `user` field since the webhook has no
-    // other way to know who paid. If this lookup fails, log loudly rather
-    // than silently dropping a completed payment.
-    const customerEmail = charge.customer?.email;
-    const user = customerEmail ? await User.findOne({ email: customerEmail }) : null;
-
-    if (!user) {
-      console.error(
-        `Could not insert transaction for reference ${charge.reference}: no user found for email ${customerEmail}. Payment succeeded but is UNRECORDED — needs manual reconciliation.`,
-      );
-      return;
-    }
-
     await Transaction.create({
-      user: user._id,
+      user: null,
       type: 'order_payment',
       order: null, // unknown at this point — link it manually if you can trace it back
       amount: charge.amount,
       currency: charge.currency || 'NGN',
-      method: 'card', // no 'korapay' option in your enum yet — add one if you want this distinguished from generic card payments
-      status: 'completed',
+      method: event.payment, // no 'korapay' option in your enum yet — add one if you want this distinguished from generic card payments
+      status: event.status,
       reference: charge.reference,
       confirmedAt: new Date(),
       metadata: {

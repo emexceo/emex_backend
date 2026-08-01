@@ -40,7 +40,7 @@ const transactionSchema = new mongoose.Schema(
 
     method: {
       type: String,
-      enum: ['bank_transfer', 'wallet', 'card'],
+      enum: ['bank_transfer', 'pay_with_bank', 'card'],
       default: 'bank_transfer',
     },
 
