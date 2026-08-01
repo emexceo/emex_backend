@@ -41,7 +41,11 @@ const handleKorapayWebhook = async (req, res) => {
 
   const event = req.body.event; // e.g. 'charge.success', 'charge.failed'
   const charge = req.body.data;
+
+  console.log(event, charge)
   if (!charge?.reference) return;
+
+  
 
   const isSuccess = event === 'charge.success' && charge.status === 'success';
 

@@ -11,12 +11,10 @@ const {
   uploadVendorLogo,
   uploadVendorCoverImage,
   approveVendor,
+  getVendorAnalytics
 } = require("../controllers/vendorController");
 const { protect, authorize } = require("../middleware/auth");
 
-// Specific/static routes MUST come before "/:id" — otherwise Express matches
-// "/me" as if "me" were the :id param, and Mongoose throws a CastError trying
-// to treat the string "me" as an ObjectId.
 router.get("/me", protect, authorize("vendor"), getMyVendorProfile);
 router.put("/me", protect, authorize("vendor"), updateMyVendorProfile);
 router.patch("/me/status", protect, authorize("vendor"), toggleOpenStatus);
@@ -38,6 +36,7 @@ router.post(
 
 // Public listing route
 router.get("/", getVendors);
+router.get('/me/analytics', protect, authorize('vendor'), getVendorAnalytics);
 
 // Parameterized route goes LAST among GETs on this path shape
 router.get("/:id", getVendorById);

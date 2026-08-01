@@ -3,7 +3,7 @@ const mongoose = require('mongoose');
 const riderSchema = new mongoose.Schema(
   {
     user: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true, unique: true },
-    vehicleType: { type: String, enum: ['bike', 'motorcycle', 'car', 'bicycle', 'on_foot'], default: 'motorcycle' },
+    vehicleType: { type: String, enum: ['bike', 'motorcycle', 'car', 'bicycle', 'on_foot'], default: 'bicycle' },
     licensePlate: String,
     isAvailable: { type: Boolean, default: false }, // toggled online/offline by rider
     isApproved: { type: Boolean, default: false }, // admin verification
