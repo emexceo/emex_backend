@@ -1,4 +1,4 @@
-const mongoose = require('mongoose');
+const mongoose = require("mongoose");
 
 const transactionSchema = new mongoose.Schema(
   {
@@ -6,14 +6,14 @@ const transactionSchema = new mongoose.Schema(
     // out, or rider being paid out) so wallets/history can always be scoped.
     user: {
       type: mongoose.Schema.Types.ObjectId,
-      ref: 'User',
-      required: true,
+      ref: "User",
+      default: null,
       index: true,
     },
 
     type: {
       type: String,
-      enum: ['order_payment', 'vendor_payout', 'rider_payout', 'refund'],
+      enum: ["order_payment", "vendor_payout", "rider_payout", "refund"],
       required: true,
       index: true,
     },
@@ -22,7 +22,7 @@ const transactionSchema = new mongoose.Schema(
     // multiple orders rather than tie to a single one.
     order: {
       type: mongoose.Schema.Types.ObjectId,
-      ref: 'Order',
+      ref: "Order",
       default: null,
       index: true,
     },
@@ -30,24 +30,24 @@ const transactionSchema = new mongoose.Schema(
     amount: {
       type: Number,
       required: true,
-      min: [0, 'Amount cannot be negative'],
+      min: [0, "Amount cannot be negative"],
     },
 
     currency: {
       type: String,
-      default: 'NGN',
+      default: "NGN",
     },
 
     method: {
       type: String,
-      enum: ['bank_transfer', 'pay_with_bank', 'card'],
-      default: 'bank_transfer',
+      enum: ["bank_transfer", "pay_with_bank", "card"],
+      default: "bank_transfer",
     },
 
     status: {
       type: String,
-      enum: ['pending', 'completed', 'failed', 'reversed'],
-      default: 'pending',
+      enum: ["pending", "success", "failed", "reversed"],
+      default: "pending",
       index: true,
     },
 
@@ -69,7 +69,7 @@ const transactionSchema = new mongoose.Schema(
     // by an admin, vs automatically by a payment webhook.
     confirmedBy: {
       type: mongoose.Schema.Types.ObjectId,
-      ref: 'User',
+      ref: "User",
       default: null,
     },
     confirmedAt: {
@@ -77,10 +77,10 @@ const transactionSchema = new mongoose.Schema(
       default: null,
     },
   },
-  { timestamps: true }
+  { timestamps: true },
 );
 
 // Common query pattern: "this user's transactions of a given type, newest first"
 transactionSchema.index({ user: 1, type: 1, createdAt: -1 });
 
-module.exports = mongoose.model('Transaction', transactionSchema);
+module.exports = mongoose.model("Transaction", transactionSchema);
