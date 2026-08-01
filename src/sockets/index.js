@@ -1,6 +1,7 @@
 const jwt = require("jsonwebtoken");
 const Rider = require("../models/Rider");
 const Order = require("../models/Order");
+const { assignRiderToOrder } = require("../services/assignRider");
 
 /**
  * Real-time layer.
@@ -88,6 +89,20 @@ const initSockets = (io) => {
         // Notify the vendor dashboard
         io.to(`vendor:${order.vendor}`).emit("order:update", order);
 
+        // The moment an order enters 'assign_riders' (e.g. vendor marks it
+        // ready), kick off rider assignment immediately instead of waiting
+        // on a poll. Not awaited — it does its own DB writes and emits
+        // ('order:assigned' to the claimed rider) on its own time and
+        // shouldn't hold up the callback below.
+        if (status === "assign_riders") {
+          assignRiderToOrder(order._id).catch((err) => {
+            console.error(
+              `[socket] assignRiderToOrder failed for order ${order._id}:`,
+              err,
+            );
+          });
+        }
+
         // Respond to the requesting client
         callback({
           success: true,
@@ -118,8 +133,8 @@ const initSockets = (io) => {
       );
       if (!rider || !rider.currentOrder) return;
 
-      io.to(`order:${rider.currentOrder}`).emit("rider:location", {
-        orderId: rider.currentOrder,
+      io.to(`order:${orderId}`).emit("rider:location", {
+        orderId: orderId,
         coordinates: [lng, lat],
         updatedAt: new Date(),
       });

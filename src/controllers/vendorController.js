@@ -1,10 +1,11 @@
-const asyncHandler = require('express-async-handler');
-const Vendor = require('../models/Vendor');
-const { uploadBuffer } = require('../utils/cloudinary');
-const { geocodeAddress } = require('../utils/geocode');
-const Order = require('../models/Order');
-const Transaction = require('../models/Transaction');
-const Review = require('../models/Review');
+const asyncHandler = require("express-async-handler");
+const Vendor = require("../models/Vendor");
+const { uploadBuffer } = require("../utils/cloudinary");
+const { geocodeAddress } = require("../utils/geocode");
+const Order = require("../models/Order");
+const Transaction = require("../models/Transaction");
+const Review = require("../models/Review");
+const mongoose = require("mongoose");
 
 // @desc   Get vendors near a location, optionally filtered by type, sorted
 //         by distance (default) or by a recommendation score.
@@ -14,7 +15,7 @@ const Review = require('../models/Review');
 // Mirrors the frontend's TABS type values exactly — restaurant, lounge,
 // spot ("Local spot"), grocery, mall. Anything else is rejected rather than
 // silently passed into the Mongo filter.
-const VENDOR_TYPES = ['restaurant', 'lounge', 'spot', 'grocery', 'mall'];
+const VENDOR_TYPES = ["restaurant", "lounge", "spot", "grocery", "mall"];
 
 const DEFAULT_RADIUS_KM = 10;
 const MAX_RADIUS_KM = 50; // guards against someone passing radius=99999 and scanning the whole collection
@@ -25,7 +26,7 @@ const MAX_LIMIT = 50;
 // "grill (" can't throw, and so someone can't slip in a pattern that's
 // expensive to evaluate (basic ReDoS hardening) or that matches everything.
 function escapeRegex(str) {
-  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 const getVendors = async (req, res) => {
@@ -34,7 +35,7 @@ const getVendors = async (req, res) => {
   // --- Validate inputs up front; bad input is a 400, not a silent fallback ---
   if (type && !VENDOR_TYPES.includes(type)) {
     return res.status(400).json({
-      message: `Invalid type "${type}". Must be one of: ${VENDOR_TYPES.join(', ')}.`,
+      message: `Invalid type "${type}". Must be one of: ${VENDOR_TYPES.join(", ")}.`,
     });
   }
 
@@ -43,29 +44,30 @@ const getVendors = async (req, res) => {
   const hasCoords = lat !== undefined && lng !== undefined;
 
   if (hasCoords && (!Number.isFinite(latNum) || !Number.isFinite(lngNum))) {
-    return res.status(400).json({ message: 'lat/lng must be valid numbers.' });
+    return res.status(400).json({ message: "lat/lng must be valid numbers." });
   }
   if (hasCoords && (Math.abs(latNum) > 90 || Math.abs(lngNum) > 180)) {
-    return res.status(400).json({ message: 'lat/lng out of range.' });
+    return res.status(400).json({ message: "lat/lng out of range." });
   }
 
   const radiusKm = Math.min(
     Math.max(Number(radius) > 0 ? Number(radius) : DEFAULT_RADIUS_KM, 0.1),
-    MAX_RADIUS_KM
+    MAX_RADIUS_KM,
   );
 
   const limitNum = Math.min(
     Math.max(Number(limit) > 0 ? Number(limit) : DEFAULT_LIMIT, 1),
-    MAX_LIMIT
+    MAX_LIMIT,
   );
 
-  const sortMode = sort === 'recommended' ? 'recommended' : 'distance';
+  const sortMode = sort === "recommended" ? "recommended" : "distance";
 
   // Non-geo filters, applied either inside the $geoNear stage's `query`
   // option or as a plain filter when there's no location to search from.
   const filters = {};
   if (type) filters.type = type;
-  if (search) filters.businessName = { $regex: escapeRegex(search), $options: 'i' };
+  if (search)
+    filters.businessName = { $regex: escapeRegex(search), $options: "i" };
 
   let vendors;
 
@@ -74,10 +76,10 @@ const getVendors = async (req, res) => {
       {
         $geoNear: {
           near: {
-            type: 'Point',
+            type: "Point",
             coordinates: [lngNum, latNum],
           },
-          distanceField: 'distanceMeters',
+          distanceField: "distanceMeters",
           maxDistance: radiusKm * 1000, // km → meters
           spherical: true,
           query: filters, // type/search applied here, before distance calc
@@ -87,13 +89,13 @@ const getVendors = async (req, res) => {
         // Round to 1 decimal so the UI isn't showing "3.284729km"
         $addFields: {
           distanceKm: {
-            $round: [{ $divide: ['$distanceMeters', 1000] }, 1],
+            $round: [{ $divide: ["$distanceMeters", 1000] }, 1],
           },
         },
       },
     ];
 
-    if (sortMode === 'recommended') {
+    if (sortMode === "recommended") {
       pipeline.push(
         {
           // Blend rating and review volume into one score so a 5.0 from a
@@ -103,12 +105,12 @@ const getVendors = async (req, res) => {
           $addFields: {
             recommendationScore: {
               $add: [
-                { $multiply: [{ $ifNull: ['$rating', 3] }, 10] },
+                { $multiply: [{ $ifNull: ["$rating", 3] }, 10] },
                 {
                   $multiply: [
                     {
                       $min: [
-                        { $ln: { $add: [{ $ifNull: ['$numReviews', 0] }, 1] } },
+                        { $ln: { $add: [{ $ifNull: ["$numReviews", 0] }, 1] } },
                         4, // caps review-volume influence so it can't dominate rating
                       ],
                     },
@@ -118,20 +120,20 @@ const getVendors = async (req, res) => {
                 // Small nudge toward closer vendors so "recommended" still
                 // leans local rather than surfacing a great spot at the
                 // very edge of the radius over an equally good one nearby.
-                { $multiply: [{ $subtract: [radiusKm, '$distanceKm'] }, 0.3] },
+                { $multiply: [{ $subtract: [radiusKm, "$distanceKm"] }, 0.3] },
               ],
             },
           },
         },
         { $sort: { recommendationScore: -1 } },
         { $limit: limitNum },
-        { $project: { distanceMeters: 0, recommendationScore: 0 } }
+        { $project: { distanceMeters: 0, recommendationScore: 0 } },
       );
     } else {
       pipeline.push(
         { $sort: { distanceKm: 1 } },
         { $limit: limitNum },
-        { $project: { distanceMeters: 0 } }
+        { $project: { distanceMeters: 0 } },
       );
     }
 
@@ -140,7 +142,9 @@ const getVendors = async (req, res) => {
     // No coordinates — recommended just falls back to rating desc, distance
     // sort has nothing to sort by so it falls back to insertion order.
     const query = Vendor.find(filters).limit(limitNum);
-    vendors = await (sortMode === 'recommended' ? query.sort({ rating: -1 }) : query);
+    vendors = await (sortMode === "recommended"
+      ? query.sort({ rating: -1 })
+      : query);
   }
 
   res.json({ data: vendors });
@@ -153,7 +157,7 @@ const getVendorById = asyncHandler(async (req, res) => {
   const vendor = await Vendor.findById(req.params.id);
   if (!vendor) {
     res.status(404);
-    throw new Error('Vendor not found');
+    throw new Error("Vendor not found");
   }
   res.json({ success: true, data: vendor });
 });
@@ -165,7 +169,7 @@ const getMyVendorProfile = asyncHandler(async (req, res) => {
   const vendor = await Vendor.findOne({ owner: req.user._id });
   if (!vendor) {
     res.status(404);
-    throw new Error('Vendor profile not found');
+    throw new Error("Vendor profile not found");
   }
   res.json({ success: true, data: vendor });
 });
@@ -177,13 +181,22 @@ const updateMyVendorProfile = asyncHandler(async (req, res) => {
   const vendor = await Vendor.findOne({ owner: req.user._id });
   if (!vendor) {
     res.status(404);
-    throw new Error('Vendor profile not found');
+    throw new Error("Vendor profile not found");
   }
 
   const allowedFields = [
-    'businessName', 'description', 'logoUrl', 'coverImageUrl', 'categories',
-    'address', 'location', 'contactPhone', 'openingHours', 'minOrderAmount',
-    'deliveryFee', 'avgPrepTimeMins',
+    "businessName",
+    "description",
+    "logoUrl",
+    "coverImageUrl",
+    "categories",
+    "address",
+    "location",
+    "contactPhone",
+    "openingHours",
+    "minOrderAmount",
+    "deliveryFee",
+    "avgPrepTimeMins",
   ];
 
   const addressChanged =
@@ -202,7 +215,7 @@ const updateMyVendorProfile = asyncHandler(async (req, res) => {
     const coords = await geocodeAddress(req.body.address);
     if (coords) {
       vendor.location = {
-        type: 'Point',
+        type: "Point",
         coordinates: [coords.lng, coords.lat], // GeoJSON order: [lng, lat]
       };
     }
@@ -221,11 +234,11 @@ const updateMyVendorProfile = asyncHandler(async (req, res) => {
 // @route  GET /api/vendors/me/status
 // @access Private (vendor)
 const getMyOpenStatus = asyncHandler(async (req, res) => {
-  const vendor = await Vendor.findOne({ owner: req.user._id }).select('isOpen');
+  const vendor = await Vendor.findOne({ owner: req.user._id }).select("isOpen");
 
   if (!vendor) {
     res.status(404);
-    throw new Error('Vendor profile not found');
+    throw new Error("Vendor profile not found");
   }
 
   res.json({ success: true, data: { isOpen: vendor.isOpen } });
@@ -238,9 +251,10 @@ const toggleOpenStatus = asyncHandler(async (req, res) => {
   const vendor = await Vendor.findOne({ owner: req.user._id });
   if (!vendor) {
     res.status(404);
-    throw new Error('Vendor profile not found');
+    throw new Error("Vendor profile not found");
   }
-  vendor.isOpen = req.body.isOpen !== undefined ? req.body.isOpen : !vendor.isOpen;
+  vendor.isOpen =
+    req.body.isOpen !== undefined ? req.body.isOpen : !vendor.isOpen;
   await vendor.save();
   res.json({ success: true, data: { isOpen: vendor.isOpen } });
 });
@@ -251,16 +265,16 @@ const toggleOpenStatus = asyncHandler(async (req, res) => {
 const uploadVendorLogo = asyncHandler(async (req, res) => {
   if (!req.file) {
     res.status(400);
-    throw new Error('No image file was provided');
+    throw new Error("No image file was provided");
   }
 
   const vendor = await Vendor.findOne({ owner: req.user._id });
   if (!vendor) {
     res.status(404);
-    throw new Error('Vendor profile not found');
+    throw new Error("Vendor profile not found");
   }
 
-  const result = await uploadBuffer(req.file.buffer, 'ember/vendor-logos');
+  const result = await uploadBuffer(req.file.buffer, "ember/vendor-logos");
   vendor.profileImage = result.secure_url;
   await vendor.save();
 
@@ -273,23 +287,23 @@ const uploadVendorLogo = asyncHandler(async (req, res) => {
 const uploadVendorCoverImage = asyncHandler(async (req, res) => {
   if (!req.file) {
     res.status(400);
-    throw new Error('No image file was provided');
+    throw new Error("No image file was provided");
   }
 
   const vendor = await Vendor.findOne({ owner: req.user._id });
   if (!vendor) {
     res.status(404);
-    throw new Error('Vendor profile not found');
+    throw new Error("Vendor profile not found");
   }
 
-  const result = await uploadBuffer(req.file.buffer, 'ember/vendor-covers');
+  const result = await uploadBuffer(req.file.buffer, "ember/vendor-covers");
   vendor.bannerImage = result.secure_url;
   await vendor.save();
 
   res.json({ success: true, data: { coverImageUrl: vendor.coverImageUrl } });
 });
 
-const TIMEFRAMES = ['daily', 'weekly', 'monthly', 'yearly'];
+const TIMEFRAMES = ["daily", "weekly", "monthly", "yearly"];
 
 // Returns the current/previous date ranges to compare, plus the bucket
 // shape (unit + count) used to build the performance chart for that range.
@@ -298,24 +312,24 @@ function getPeriodRange(timeframe) {
   let start, bucketUnit, bucketCount;
 
   switch (timeframe) {
-    case 'daily':
-      bucketUnit = 'hour';
+    case "daily":
+      bucketUnit = "hour";
       bucketCount = 6; // 4-hour buckets across the last 24h
       start = new Date(end.getTime() - 24 * 60 * 60 * 1000);
       break;
-    case 'monthly':
-      bucketUnit = 'week';
+    case "monthly":
+      bucketUnit = "week";
       bucketCount = 4;
       start = new Date(end.getTime() - 28 * 24 * 60 * 60 * 1000);
       break;
-    case 'yearly':
-      bucketUnit = 'month';
+    case "yearly":
+      bucketUnit = "month";
       bucketCount = 12;
       start = new Date(end.getFullYear() - 1, end.getMonth(), end.getDate());
       break;
-    case 'weekly':
+    case "weekly":
     default:
-      bucketUnit = 'day';
+      bucketUnit = "day";
       bucketCount = 7;
       start = new Date(end.getTime() - 7 * 24 * 60 * 60 * 1000);
   }
@@ -328,16 +342,18 @@ function getPeriodRange(timeframe) {
 }
 
 function formatBucketLabel(date, unit) {
-  if (unit === 'hour') {
-    return date.toLocaleTimeString('en-US', { hour: 'numeric', hour12: true }).replace(' ', '');
+  if (unit === "hour") {
+    return date
+      .toLocaleTimeString("en-US", { hour: "numeric", hour12: true })
+      .replace(" ", "");
   }
-  if (unit === 'week') {
+  if (unit === "week") {
     return `Wk ${Math.ceil(date.getDate() / 7)}`;
   }
-  if (unit === 'month') {
-    return date.toLocaleDateString('en-US', { month: 'short' });
+  if (unit === "month") {
+    return date.toLocaleDateString("en-US", { month: "short" });
   }
-  return date.toLocaleDateString('en-US', { weekday: 'short' }); // day
+  return date.toLocaleDateString("en-US", { weekday: "short" }); // day
 }
 
 function buildBucketBoundaries(start, end, unit, count) {
@@ -346,7 +362,11 @@ function buildBucketBoundaries(start, end, unit, count) {
   for (let i = 0; i < count; i++) {
     const bStart = new Date(start.getTime() + i * stepMs);
     const bEnd = new Date(start.getTime() + (i + 1) * stepMs);
-    boundaries.push({ start: bStart, end: bEnd, label: formatBucketLabel(bStart, unit) });
+    boundaries.push({
+      start: bStart,
+      end: bEnd,
+      label: formatBucketLabel(bStart, unit),
+    });
   }
   return boundaries;
 }
@@ -358,27 +378,34 @@ function pctChange(current, previous) {
 }
 
 function mapOrderStatus(status) {
-  if (status === 'completed') return 'completed';
-  if (['preparing', 'ready', 'out_for_delivery'].includes(status)) return 'in-progress';
-  return 'pending';
+  if (status === "completed") return "completed";
+  if (["preparing", "ready", "out_for_delivery"].includes(status))
+    return "in-progress";
+  return "pending";
 }
 
 async function computePeriodStats(vendorId, start, end) {
   const [orderAgg] = await Order.aggregate([
-    { $match: { vendor: vendorId, status: 'completed', createdAt: { $gte: start, $lt: end } } },
+    {
+      $match: {
+        vendor: vendorId,
+        status: "completed",
+        createdAt: { $gte: start, $lt: end },
+      },
+    },
     {
       $group: {
         _id: null,
-        revenue: { $sum: '$total' },
+        revenue: { $sum: "$total" },
         orders: { $sum: 1 },
-        customers: { $addToSet: '$customer' },
+        customers: { $addToSet: "$customer" },
       },
     },
   ]);
 
   const [ratingAgg] = await Review.aggregate([
     { $match: { vendor: vendorId, createdAt: { $gte: start, $lt: end } } },
-    { $group: { _id: null, avgRating: { $avg: '$rating' } } },
+    { $group: { _id: null, avgRating: { $avg: "$rating" } } },
   ]);
 
   return {
@@ -395,17 +422,19 @@ async function computePeriodStats(vendorId, start, end) {
 async function computePerformanceSeries(vendorId, start, end, boundaries) {
   const orders = await Order.find({
     vendor: vendorId,
-    status: 'completed',
+    status: "completed",
     createdAt: { $gte: start, $lt: end },
   })
-    .select('total createdAt')
+    .select("total createdAt")
     .lean();
 
   const revenue = new Array(boundaries.length).fill(0);
   const ordersCount = new Array(boundaries.length).fill(0);
 
   for (const order of orders) {
-    const idx = boundaries.findIndex((b) => order.createdAt >= b.start && order.createdAt < b.end);
+    const idx = boundaries.findIndex(
+      (b) => order.createdAt >= b.start && order.createdAt < b.end,
+    );
     if (idx === -1) continue;
     revenue[idx] += order.total;
     ordersCount[idx] += 1;
@@ -420,101 +449,148 @@ async function computePerformanceSeries(vendorId, start, end, boundaries) {
 
 const getVendorAnalytics = async (req, res) => {
   try {
-    const vendorId = req.user?._id || req.user;
-    const timeframe = TIMEFRAMES.includes(req.query.timeframe) ? req.query.timeframe : 'weekly';
+    const vendorDoc = await Vendor.findOne({ owner: req.user._id }).select(
+      "_id",
+    );
+    if (!vendorDoc) {
+      return res.status(404).json({ message: "Vendor profile not found." });
+    }
+    const vendorId = vendorDoc._id;
+    console.log(vendorId)
+    const timeframe = TIMEFRAMES.includes(req.query.timeframe)
+      ? req.query.timeframe
+      : "weekly";
 
-    const { start, end, prevStart, prevEnd, bucketUnit, bucketCount } = getPeriodRange(timeframe);
-    const boundaries = buildBucketBoundaries(start, end, bucketUnit, bucketCount);
+    const { start, end, prevStart, prevEnd, bucketUnit, bucketCount } =
+      getPeriodRange(timeframe);
+    const boundaries = buildBucketBoundaries(
+      start,
+      end,
+      bucketUnit,
+      bucketCount,
+    );
 
-    const [current, previous, performanceData, walletTx, walletTotals, recentOrdersRaw, newCustomerAgg, prepTimeAgg] =
-      await Promise.all([
-        computePeriodStats(vendorId, start, end),
-        computePeriodStats(vendorId, prevStart, prevEnd),
-        computePerformanceSeries(vendorId, start, end, boundaries),
-        Transaction.find({ vendor: vendorId }).sort({ createdAt: -1 }).limit(5).lean(),
-        Transaction.aggregate([
-          { $match: { vendor: vendorId } },
-          {
-            $group: {
-              _id: '$status',
-              net: {
-                $sum: { $cond: [{ $eq: ['$type', 'credit'] }, '$amount', { $multiply: ['$amount', -1] }] },
+    const [
+      current,
+      previous,
+      performanceData,
+      walletTx,
+      walletTotals,
+      recentOrdersRaw,
+      newCustomerAgg,
+      prepTimeAgg,
+    ] = await Promise.all([
+      computePeriodStats(vendorId, start, end),
+      computePeriodStats(vendorId, prevStart, prevEnd),
+      computePerformanceSeries(vendorId, start, end, boundaries),
+      Transaction.find({ vendor: vendorId })
+        .sort({ createdAt: -1 })
+        .limit(5)
+        .lean(),
+      Transaction.aggregate([
+        { $match: { vendor: vendorId } },
+        {
+          $group: {
+            _id: "$status",
+            net: {
+              $sum: {
+                $cond: [
+                  { $eq: ["$type", "credit"] },
+                  "$amount",
+                  { $multiply: ["$amount", -1] },
+                ],
               },
             },
           },
-        ]),
-        Order.find({ vendor: vendorId })
-          .sort({ createdAt: -1 })
-          .limit(4)
-          .populate('customer', 'name')
-          .lean(),
-        // "New customers" = customers whose first-ever completed order with
-        // this vendor falls inside the current period.
-        Order.aggregate([
-          { $match: { vendor: vendorId, status: 'completed' } },
-          { $group: { _id: '$customer', firstOrder: { $min: '$createdAt' } } },
-          { $match: { firstOrder: { $gte: start, $lt: end } } },
-          { $count: 'count' },
-        ]),
-        Order.aggregate([
-          {
-            $match: {
-              vendor: vendorId,
-              status: 'completed',
-              createdAt: { $gte: start, $lt: end },
-              'statusTimestamps.preparing': { $exists: true },
-              'statusTimestamps.ready': { $exists: true },
-            },
+        },
+      ]),
+      Order.find({ vendor: vendorId })
+        .sort({ createdAt: -1 })
+        .limit(4)
+        .populate("customer", "name")
+        .lean(),
+      // "New customers" = customers whose first-ever completed order with
+      // this vendor falls inside the current period.
+      Order.aggregate([
+        { $match: { vendor: vendorId, status: "completed" } },
+        { $group: { _id: "$customer", firstOrder: { $min: "$createdAt" } } },
+        { $match: { firstOrder: { $gte: start, $lt: end } } },
+        { $count: "count" },
+      ]),
+      Order.aggregate([
+        {
+          $match: {
+            vendor: vendorId,
+            status: "completed",
+            createdAt: { $gte: start, $lt: end },
+            "statusTimestamps.preparing": { $exists: true },
+            "statusTimestamps.ready": { $exists: true },
           },
-          {
-            $group: {
-              _id: null,
-              avgMinutes: {
-                $avg: { $divide: [{ $subtract: ['$statusTimestamps.ready', '$statusTimestamps.preparing'] }, 60000] },
+        },
+        {
+          $group: {
+            _id: null,
+            avgMinutes: {
+              $avg: {
+                $divide: [
+                  {
+                    $subtract: [
+                      "$statusTimestamps.ready",
+                      "$statusTimestamps.preparing",
+                    ],
+                  },
+                  60000,
+                ],
               },
             },
           },
-        ]),
-      ]);
+        },
+      ]),
+    ]);
 
-    const settled = walletTotals.find((g) => g._id === 'settled')?.net || 0;
-    const pending = walletTotals.find((g) => g._id === 'pending')?.net || 0;
+    const settled = walletTotals.find((g) => g._id === "settled")?.net || 0;
+    const pending = walletTotals.find((g) => g._id === "pending")?.net || 0;
     const balance = settled;
     const available = balance - Math.max(pending, 0);
-    const avgOrderValue = current.orders > 0 ? current.revenue / current.orders : 0;
+    const avgOrderValue =
+      current.orders > 0 ? current.revenue / current.orders : 0;
 
     res.json({
       data: {
         stats: {
           revenue: {
-            label: 'Total revenue',
+            label: "Total revenue",
             total: Math.round(current.revenue * 100) / 100,
             change: pctChange(current.revenue, previous.revenue),
-            trend: current.revenue >= previous.revenue ? 'up' : 'down',
+            trend: current.revenue >= previous.revenue ? "up" : "down",
           },
           orders: {
-            label: 'Total orders',
+            label: "Total orders",
             total: current.orders,
             change: pctChange(current.orders, previous.orders),
-            trend: current.orders >= previous.orders ? 'up' : 'down',
+            trend: current.orders >= previous.orders ? "up" : "down",
           },
           customers: {
-            label: 'Active customers',
+            label: "Active customers",
             total: current.customers,
             change: pctChange(current.customers, previous.customers),
-            trend: current.customers >= previous.customers ? 'up' : 'down',
+            trend: current.customers >= previous.customers ? "up" : "down",
           },
           rating: {
-            label: 'Average rating',
-            total: current.rating != null ? Math.round(current.rating * 10) / 10 : previous.rating || 0,
+            label: "Average rating",
+            total:
+              current.rating != null
+                ? Math.round(current.rating * 10) / 10
+                : previous.rating || 0,
             // Absolute star difference, not a percentage — the frontend
             // renders this one with a "★" suffix instead of "%".
             change:
               current.rating != null && previous.rating != null
                 ? Math.round((current.rating - previous.rating) * 10) / 10
                 : 0,
-            trend: (current.rating || 0) >= (previous.rating || 0) ? 'up' : 'down',
-            unit: 'stars',
+            trend:
+              (current.rating || 0) >= (previous.rating || 0) ? "up" : "down",
+            unit: "stars",
           },
         },
         wallet: {
@@ -532,22 +608,27 @@ const getVendorAnalytics = async (req, res) => {
         performanceData,
         recentOrders: recentOrdersRaw.map((o) => ({
           id: `#${String(o._id).slice(-4)}`,
-          customer: o.customer?.name || 'Customer',
+          customer: o.customer?.name || "Customer",
           items: o.items?.length || 0,
-          total: o.total,
-          status: mapOrderStatus(o.status),
+          total: o.pricing.itemsTotal,
+          status: o.status,
           time: o.createdAt,
         })),
         quickStats: {
           avgOrderValue: Math.round(avgOrderValue * 100) / 100,
           newCustomers: newCustomerAgg[0]?.count || 0,
-          rating: current.rating != null ? Math.round(current.rating * 10) / 10 : 0,
-          avgPrepTimeMinutes: prepTimeAgg[0] ? Math.round(prepTimeAgg[0].avgMinutes) : null,
+          rating:
+            current.rating != null ? Math.round(current.rating * 10) / 10 : 0,
+          avgPrepTimeMinutes: prepTimeAgg[0]
+            ? Math.round(prepTimeAgg[0].avgMinutes)
+            : null,
         },
       },
     });
   } catch (err) {
-    res.status(500).json({ message: 'Could not load analytics.', error: err.message });
+    res
+      .status(500)
+      .json({ message: "Could not load analytics.", error: err.message });
   }
 };
 
@@ -558,11 +639,11 @@ const approveVendor = asyncHandler(async (req, res) => {
   const vendor = await Vendor.findByIdAndUpdate(
     req.params.id,
     { isApproved: true },
-    { new: true }
+    { new: true },
   );
   if (!vendor) {
     res.status(404);
-    throw new Error('Vendor not found');
+    throw new Error("Vendor not found");
   }
   res.json({ success: true, data: vendor });
 });

@@ -4,6 +4,18 @@ const Order = require("../models/Order");
 const Transaction = require("../models/Transaction");
 const { getIO } = require("../sockets/index");
 
+// The rider-facing sub-flow a single order moves through once assigned.
+// Mirrors the frontend's FLOW array exactly — keep these in sync. This is
+// per-order now, not per-rider: each order in a rider's queue tracks its
+// own position in this flow independently.
+const RIDER_FLOW = ['rider_assigned', 'picked_up', 'on_the_way', 'delivered'];
+
+// Placeholder commission split — replace with your real formula and call
+// it wherever orders/quotes get created, not just here.
+function computeRiderPayout(deliveryFee) {
+  return Math.round(deliveryFee * 0.8 * 100) / 100;
+}
+
 // @desc   Get logged-in rider's profile
 // @route  GET /api/riders/me
 // @access Private (rider)
@@ -30,69 +42,25 @@ const setAvailability = asyncHandler(async (req, res) => {
   res.json({ success: true, data: { isAvailable: rider.isAvailable } });
 });
 
-// @desc   Update location via REST (fallback; prefer the socket 'rider:location' event for live updates)
-// @route  PATCH /api/riders/me/location
-// @access Private (rider)
-const updateLocation = asyncHandler(async (req, res) => {
-  const { lng, lat } = req.body;
-  const rider = await Rider.findOneAndUpdate(
-    { user: req.user._id },
-    { currentLocation: { type: "Point", coordinates: [lng, lat] } },
-    { new: true },
-  );
-  if (!rider) {
-    res.status(404);
-    throw new Error("Rider profile not found");
-  }
-  res.json({ success: true, data: rider.currentLocation });
-});
 
-// The rider-facing sub-flow an order moves through once a rider has been
-// assigned. Mirrors the frontend's FLOW array exactly — keep these in sync.
-const RIDER_FLOW = ["rider_assigned", "picked_up", "on_the_way", "delivered"];
-
-// Placeholder commission split — 80% of the delivery fee goes to the
-// rider, 20% stays with the platform. Replace with your real formula (flat
-// rate + per-km, tiered, whatever it actually is) and call this wherever
-// orders/quotes get created, not just here.
-function computeRiderPayout(deliveryFee) {
-  return Math.round(deliveryFee * 0.6 * 100) / 100;
-}
-
-// @desc   Get the rider's dashboard: lifetime stats + wallet
+// @desc   Get the rider's dashboard: lifetime stats + wallet + capacity
 // @route  GET /api/riders/me/dashboard
 // @access Private (rider)
 const getRiderDashboard = asyncHandler(async (req, res) => {
   const rider = await Rider.findOne({ user: req.user._id });
   if (!rider) {
     res.status(404);
-    throw new Error("Rider profile not found");
+    throw new Error('Rider profile not found');
   }
 
   const [avgTimeAgg, walletTotals] = await Promise.all([
     Order.aggregate([
-      {
-        $match: {
-          rider: rider._id,
-          status: "delivered",
-          "statusTimestamps.rider_assigned": { $exists: true },
-        },
-      },
+      { $match: { rider: rider._id, status: 'delivered', 'statusTimestamps.rider_assigned': { $exists: true } } },
       {
         $group: {
           _id: null,
           avgMinutes: {
-            $avg: {
-              $divide: [
-                {
-                  $subtract: [
-                    "$statusTimestamps.delivered",
-                    "$statusTimestamps.rider_assigned",
-                  ],
-                },
-                60000,
-              ],
-            },
+            $avg: { $divide: [{ $subtract: ['$statusTimestamps.delivered', '$statusTimestamps.rider_assigned'] }, 60000] },
           },
         },
       },
@@ -101,100 +69,96 @@ const getRiderDashboard = asyncHandler(async (req, res) => {
       { $match: { rider: rider._id } },
       {
         $group: {
-          _id: "$status",
-          net: {
-            $sum: {
-              $cond: [
-                { $eq: ["$type", "credit"] },
-                "$amount",
-                { $multiply: ["$amount", -1] },
-              ],
-            },
-          },
+          _id: '$status',
+          net: { $sum: { $cond: [{ $eq: ['$type', 'credit'] }, '$amount', { $multiply: ['$amount', -1] }] } },
         },
       },
     ]),
   ]);
 
-  const settled = walletTotals.find((g) => g._id === "settled")?.net || 0;
-  const pending = walletTotals.find((g) => g._id === "pending")?.net || 0;
+  const settled = walletTotals.find((g) => g._id === 'settled')?.net || 0;
+  const pending = walletTotals.find((g) => g._id === 'pending')?.net || 0;
 
   res.json({
     success: true,
     data: {
       stats: {
         totalDelivered: rider.numDeliveries,
-        totalRevenue: Math.round(settled * 100) / 100, // lifetime settled earnings
-        avgDeliveryTimeMinutes: avgTimeAgg[0]
-          ? Math.round(avgTimeAgg[0].avgMinutes)
-          : null,
+        totalRevenue: Math.round(settled * 100) / 100,
+        avgDeliveryTimeMinutes: avgTimeAgg[0] ? Math.round(avgTimeAgg[0].avgMinutes) : null,
         rating: rider.rating,
       },
       wallet: {
         balance: Math.round(settled * 100) / 100,
         pending: Math.round(pending * 100) / 100,
       },
+      capacity: {
+        active: rider.currentOrders.length,
+        max: rider.maxConcurrentOrders,
+      },
     },
   });
 });
 
-// @desc   Get the rider's current order, if any (rider_assigned/picked_up/on_the_way)
+// @desc   Get every order currently assigned to this rider
 // @route  GET /api/riders/me/orders/active
 // @access Private (rider)
-const getActiveOrder = asyncHandler(async (req, res) => {
+const getActiveOrders = asyncHandler(async (req, res) => {
   const rider = await Rider.findOne({ user: req.user._id });
   if (!rider) {
     res.status(404);
-    throw new Error("Rider profile not found");
+    throw new Error('Rider profile not found');
   }
 
-  const order = await Order.findOne({
+  // FIFO by assignment time — oldest-assigned order first, so the UI's
+  // default ordering nudges the rider toward finishing what's been
+  // waiting longest rather than whichever loaded last.
+  const orders = await Order.find({
     rider: rider._id,
-    status: { $in: ["rider_assigned", "picked_up", "on_the_way"] },
+    status: { $in: ['rider_assigned', 'picked_up', 'on_the_way'] },
   })
-    .populate("vendor", "businessName location address")
-    .populate("customer", "name phone")
+    .sort({ 'statusTimestamps.rider_assigned': 1 })
+    .populate('vendor', 'businessName location address')
+    .populate('customer', 'name phone')
     .lean();
 
-  res.json({ success: true, data: order || null });
+  res.json({ success: true, data: orders });
 });
 
-// @desc   Advance an order to the next step in the rider flow
+// @desc   Advance one order (from the rider's queue) to its next status
 // @route  PATCH /api/riders/me/orders/:id/status
 // @access Private (rider)
 const advanceOrderStatus = asyncHandler(async (req, res) => {
   const rider = await Rider.findOne({ user: req.user._id });
   if (!rider) {
     res.status(404);
-    throw new Error("Rider profile not found");
+    throw new Error('Rider profile not found');
   }
 
   const order = await Order.findOne({ _id: req.params.id, rider: rider._id });
   if (!order) {
     res.status(404);
-    throw new Error("Order not found for this rider");
+    throw new Error('Order not found for this rider');
   }
 
   const currentIndex = RIDER_FLOW.indexOf(order.status);
   if (currentIndex === -1 || currentIndex === RIDER_FLOW.length - 1) {
     res.status(400);
-    throw new Error(
-      `Order is not in an advanceable state (currently "${order.status}").`,
-    );
+    throw new Error(`Order is not in an advanceable state (currently "${order.status}").`);
   }
 
   const nextStatus = RIDER_FLOW[currentIndex + 1];
-
   order.status = nextStatus;
   order.statusTimestamps[nextStatus] = new Date();
   await order.save();
 
-  if (nextStatus === "delivered") {
-    // Free the rider up for their next assignment and credit their payout
-    // as a pending transaction — it settles in the weekly payout run, not
-    // immediately.
-    rider.currentOrder = null;
-    rider.isAvailable = true;
+  if (nextStatus === 'delivered') {
+    // Free up exactly this order's slot — the rider may still have other
+    // active deliveries in currentOrders, so this is a $pull of one id,
+    // not a reset. isAvailable is untouched: capacity (currentOrders vs
+    // maxConcurrentOrders), not the online/offline toggle, is what gates
+    // further assignment now.
+    await Rider.updateOne({ _id: rider._id }, { $pull: { currentOrders: order._id } });
     rider.numDeliveries += 1;
     await rider.save();
 
@@ -202,9 +166,9 @@ const advanceOrderStatus = asyncHandler(async (req, res) => {
       await Transaction.create({
         rider: rider._id,
         order: order._id,
-        type: "credit",
+        type: 'credit',
         amount: order.riderPayout,
-        status: "pending",
+        status: 'pending',
         description: `Delivery payout — order #${order._id.toString().slice(-4)}`,
       });
     }
@@ -220,24 +184,16 @@ const requestPayout = asyncHandler(async (req, res) => {
   const rider = await Rider.findOne({ user: req.user._id });
   if (!rider) {
     res.status(404);
-    throw new Error("Rider profile not found");
+    throw new Error('Rider profile not found');
   }
 
   const [walletTotals] = await Promise.all([
     Transaction.aggregate([
-      { $match: { rider: rider._id, status: "settled" } },
+      { $match: { rider: rider._id, status: 'settled' } },
       {
         $group: {
           _id: null,
-          net: {
-            $sum: {
-              $cond: [
-                { $eq: ["$type", "credit"] },
-                "$amount",
-                { $multiply: ["$amount", -1] },
-              ],
-            },
-          },
+          net: { $sum: { $cond: [{ $eq: ['$type', 'credit'] }, '$amount', { $multiply: ['$amount', -1] }] } },
         },
       },
     ]),
@@ -246,15 +202,15 @@ const requestPayout = asyncHandler(async (req, res) => {
   const available = walletTotals[0]?.net || 0;
   if (available <= 0) {
     res.status(400);
-    throw new Error("No available balance to pay out.");
+    throw new Error('No available balance to pay out.');
   }
 
   const payoutTx = await Transaction.create({
     rider: rider._id,
-    type: "debit",
+    type: 'debit',
     amount: available,
-    status: "pending", // clears in the weekly payout run
-    description: "Payout request",
+    status: 'pending', // clears in the weekly payout run
+    description: 'Payout request',
   });
 
   res.json({ success: true, data: payoutTx });
@@ -263,9 +219,8 @@ const requestPayout = asyncHandler(async (req, res) => {
 module.exports = {
   getMyRiderProfile,
   setAvailability,
-  updateLocation,
   getRiderDashboard,
-  getActiveOrder,
+  getActiveOrders,
   advanceOrderStatus,
   requestPayout,
   computeRiderPayout,

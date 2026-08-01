@@ -267,6 +267,7 @@ const placeOrder = asyncHandler(async (req, res) => {
 
     transaction.user = req.user._id
     transaction.order = order._id
+    transaction.vendor = vendorId
     await transaction.save();
 
     emitOrderUpdate(req, order);

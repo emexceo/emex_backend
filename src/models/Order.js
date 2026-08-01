@@ -1,8 +1,12 @@
-const mongoose = require('mongoose');
+const mongoose = require("mongoose");
 
 const orderItemSchema = new mongoose.Schema(
   {
-    menuItem: { type: mongoose.Schema.Types.ObjectId, ref: 'MenuItem', required: true },
+    menuItem: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "MenuItem",
+      required: true,
+    },
     name: String, // snapshot at time of order
     unitPrice: Number, // snapshot (base price + selected option modifiers)
     quantity: { type: Number, required: true, min: 1 },
@@ -15,20 +19,20 @@ const orderItemSchema = new mongoose.Schema(
     ],
     subtotal: Number,
   },
-  { _id: false }
+  { _id: false },
 );
 
 // Ordered oldest -> newest; used to render a live tracking timeline
 const ORDER_STATUSES = [
-  'pending',           // placed by customer, awaiting vendor confirmation
-  'confirmed',         // vendor accepted
-  'preparing',         // vendor is preparing the order
-  'ready_for_pickup',  // ready, awaiting rider pickup
-  'rider_assigned',    // a rider has been assigned
-  'picked_up',         // rider collected the order from vendor
-  'on_the_way',        // rider en route to customer
-  'delivered',         // completed
-  'cancelled',         // cancelled by customer/vendor/admin
+  "pending", // placed by customer, awaiting vendor confirmation
+  "confirmed", // vendor accepted
+  "preparing", // vendor is preparing the order
+  "ready_for_pickup", // ready, awaiting rider pickup
+  "rider_assigned", // a rider has been assigned
+  "picked_up", // rider collected the order from vendor
+  "on_the_way", // rider en route to customer
+  "delivered", // completed
+  "cancelled", // cancelled by customer/vendor/admin
 ];
 
 const statusHistorySchema = new mongoose.Schema(
@@ -37,14 +41,26 @@ const statusHistorySchema = new mongoose.Schema(
     changedAt: { type: Date, default: Date.now },
     note: String,
   },
-  { _id: false }
+  { _id: false },
 );
 
 const orderSchema = new mongoose.Schema(
   {
-    customer: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
-    vendor: { type: mongoose.Schema.Types.ObjectId, ref: 'Vendor', required: true },
-    rider: { type: mongoose.Schema.Types.ObjectId, ref: 'Rider', default: null },
+    customer: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "User",
+      required: true,
+    },
+    vendor: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "Vendor",
+      required: true,
+    },
+    rider: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "Rider",
+      default: null,
+    },
 
     items: [orderItemSchema],
 
@@ -54,7 +70,7 @@ const orderSchema = new mongoose.Schema(
       state: String,
       country: String,
       location: {
-        type: { type: String, enum: ['Point'], default: 'Point' },
+        type: { type: String, enum: ["Point"], default: "Point" },
         coordinates: { type: [Number], default: [0, 0] },
       },
       instructions: String,
@@ -69,12 +85,21 @@ const orderSchema = new mongoose.Schema(
     },
 
     payment: {
-      method: { type: String, enum: ['korapay', 'cash_on_delivery',], default: 'korapay' },
-      status: { type: String, enum: ['pending', 'paid', 'failed', 'refunded'], default: 'pending' },
+      method: {
+        type: String,
+        enum: ["korapay", "cash_on_delivery"],
+        default: "korapay",
+      },
+      status: {
+        type: String,
+        enum: ["pending", "paid", "failed", "refunded"],
+        default: "pending",
+      },
       reference: String,
     },
+    riderPayout: { type: Number, default: 0 },
 
-    status: { type: String, enum: ORDER_STATUSES, default: 'pending' },
+    status: { type: String, enum: ORDER_STATUSES, default: "pending" },
     statusHistory: [statusHistorySchema],
 
     estimatedDeliveryAt: Date,
@@ -83,7 +108,7 @@ const orderSchema = new mongoose.Schema(
     delivery: Boolean,
     pickupcode: String,
   },
-  { timestamps: true }
+  { timestamps: true },
 );
 
 orderSchema.index({ customer: 1, createdAt: -1 });
@@ -95,5 +120,5 @@ orderSchema.methods.pushStatus = function (status, note) {
   this.statusHistory.push({ status, note, changedAt: new Date() });
 };
 
-module.exports = mongoose.model('Order', orderSchema);
+module.exports = mongoose.model("Order", orderSchema);
 module.exports.ORDER_STATUSES = ORDER_STATUSES;

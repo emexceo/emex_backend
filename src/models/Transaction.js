@@ -11,6 +11,13 @@ const transactionSchema = new mongoose.Schema(
       index: true,
     },
 
+    vendor: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "Vendor",
+      default: null,
+      index: true,
+    },
+
     type: {
       type: String,
       enum: ["order_payment", "vendor_payout", "rider_payout", "refund"],
