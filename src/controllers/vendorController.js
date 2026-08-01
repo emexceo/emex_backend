@@ -456,7 +456,6 @@ const getVendorAnalytics = async (req, res) => {
       return res.status(404).json({ message: "Vendor profile not found." });
     }
     const vendorId = vendorDoc._id;
-    console.log(vendorId)
     const timeframe = TIMEFRAMES.includes(req.query.timeframe)
       ? req.query.timeframe
       : "weekly";
@@ -548,7 +547,7 @@ const getVendorAnalytics = async (req, res) => {
       ]),
     ]);
 
-    const settled = walletTotals.find((g) => g._id === "settled")?.net || 0;
+    const settled = walletTotals.find((g) => g._id === "success")?.net || 0;
     const pending = walletTotals.find((g) => g._id === "pending")?.net || 0;
     const balance = settled;
     const available = balance - Math.max(pending, 0);
