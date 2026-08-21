@@ -2,10 +2,8 @@ const asyncHandler = require("express-async-handler");
 const Vendor = require("../models/Vendor");
 const { uploadBuffer } = require("../utils/cloudinary");
 const { geocodeAddress } = require("../utils/geocode");
-const Order = require("../models/Order");
-const Transaction = require("../models/Transaction");
-const Review = require("../models/Review");
-const mongoose = require("mongoose");
+const { isValidTimeframe } = require("../services/period");
+const { getVendorAnalytics } = require("../services/analystics");
 
 // @desc   Get vendors near a location, optionally filtered by type, sorted
 //         by distance (default) or by a recommendation score.
@@ -15,7 +13,7 @@ const mongoose = require("mongoose");
 // Mirrors the frontend's TABS type values exactly — restaurant, lounge,
 // spot ("Local spot"), grocery, mall. Anything else is rejected rather than
 // silently passed into the Mongo filter.
-const VENDOR_TYPES = ["restaurant", "lounge", "spot", "grocery", "mall"];
+const VENDOR_TYPES = ["restaurant", "lounge", "local spot", "grocery", "mall"];
 
 const DEFAULT_RADIUS_KM = 10;
 const MAX_RADIUS_KM = 50; // guards against someone passing radius=99999 and scanning the whole collection
@@ -303,333 +301,47 @@ const uploadVendorCoverImage = asyncHandler(async (req, res) => {
   res.json({ success: true, data: { coverImageUrl: vendor.coverImageUrl } });
 });
 
-const TIMEFRAMES = ["daily", "weekly", "monthly", "yearly"];
-
-// Returns the current/previous date ranges to compare, plus the bucket
-// shape (unit + count) used to build the performance chart for that range.
-function getPeriodRange(timeframe) {
-  const end = new Date();
-  let start, bucketUnit, bucketCount;
-
-  switch (timeframe) {
-    case "daily":
-      bucketUnit = "hour";
-      bucketCount = 6; // 4-hour buckets across the last 24h
-      start = new Date(end.getTime() - 24 * 60 * 60 * 1000);
-      break;
-    case "monthly":
-      bucketUnit = "week";
-      bucketCount = 4;
-      start = new Date(end.getTime() - 28 * 24 * 60 * 60 * 1000);
-      break;
-    case "yearly":
-      bucketUnit = "month";
-      bucketCount = 12;
-      start = new Date(end.getFullYear() - 1, end.getMonth(), end.getDate());
-      break;
-    case "weekly":
-    default:
-      bucketUnit = "day";
-      bucketCount = 7;
-      start = new Date(end.getTime() - 7 * 24 * 60 * 60 * 1000);
-  }
-
-  const spanMs = end.getTime() - start.getTime();
-  const prevEnd = start;
-  const prevStart = new Date(start.getTime() - spanMs);
-
-  return { start, end, prevStart, prevEnd, bucketUnit, bucketCount };
-}
-
-function formatBucketLabel(date, unit) {
-  if (unit === "hour") {
-    return date
-      .toLocaleTimeString("en-US", { hour: "numeric", hour12: true })
-      .replace(" ", "");
-  }
-  if (unit === "week") {
-    return `Wk ${Math.ceil(date.getDate() / 7)}`;
-  }
-  if (unit === "month") {
-    return date.toLocaleDateString("en-US", { month: "short" });
-  }
-  return date.toLocaleDateString("en-US", { weekday: "short" }); // day
-}
-
-function buildBucketBoundaries(start, end, unit, count) {
-  const stepMs = (end.getTime() - start.getTime()) / count;
-  const boundaries = [];
-  for (let i = 0; i < count; i++) {
-    const bStart = new Date(start.getTime() + i * stepMs);
-    const bEnd = new Date(start.getTime() + (i + 1) * stepMs);
-    boundaries.push({
-      start: bStart,
-      end: bEnd,
-      label: formatBucketLabel(bStart, unit),
-    });
-  }
-  return boundaries;
-}
-
-// One decimal place, sensible when there's no prior-period baseline.
-function pctChange(current, previous) {
-  if (!previous) return current > 0 ? 100 : 0;
-  return Math.round(((current - previous) / previous) * 1000) / 10;
-}
-
-function mapOrderStatus(status) {
-  if (status === "completed") return "completed";
-  if (["preparing", "ready", "out_for_delivery"].includes(status))
-    return "in-progress";
-  return "pending";
-}
-
-async function computePeriodStats(vendorId, start, end) {
-  const [orderAgg] = await Order.aggregate([
-    {
-      $match: {
-        vendor: vendorId,
-        status: "completed",
-        createdAt: { $gte: start, $lt: end },
-      },
-    },
-    {
-      $group: {
-        _id: null,
-        revenue: { $sum: "$total" },
-        orders: { $sum: 1 },
-        customers: { $addToSet: "$customer" },
-      },
-    },
-  ]);
-
-  const [ratingAgg] = await Review.aggregate([
-    { $match: { vendor: vendorId, createdAt: { $gte: start, $lt: end } } },
-    { $group: { _id: null, avgRating: { $avg: "$rating" } } },
-  ]);
-
-  return {
-    revenue: orderAgg?.revenue || 0,
-    orders: orderAgg?.orders || 0,
-    customers: orderAgg?.customers?.length || 0,
-    rating: ratingAgg?.avgRating ?? null,
-  };
-}
-
-// Fetches raw completed orders once for the period and buckets them in JS —
-// simpler and plenty fast at per-vendor scale, versus a date-math-heavy
-// aggregation pipeline for what's a handful of buckets.
-async function computePerformanceSeries(vendorId, start, end, boundaries) {
-  const orders = await Order.find({
-    vendor: vendorId,
-    status: "completed",
-    createdAt: { $gte: start, $lt: end },
-  })
-    .select("total createdAt")
-    .lean();
-
-  const revenue = new Array(boundaries.length).fill(0);
-  const ordersCount = new Array(boundaries.length).fill(0);
-
-  for (const order of orders) {
-    const idx = boundaries.findIndex(
-      (b) => order.createdAt >= b.start && order.createdAt < b.end,
-    );
-    if (idx === -1) continue;
-    revenue[idx] += order.total;
-    ordersCount[idx] += 1;
-  }
-
-  return {
-    labels: boundaries.map((b) => b.label),
-    revenue: revenue.map((v) => Math.round(v * 100) / 100),
-    orders: ordersCount,
-  };
-}
-
-const getVendorAnalytics = async (req, res) => {
+/**
+ * GET /vendor/analytics
+ *
+ * Security (objective #18):
+ *  - vendorId is ALWAYS derived from `req.user._id` via the Vendor lookup.
+ *    It is never read from req.query/req.params/req.body. There is no code
+ *    path here that lets a caller pass someone else's vendorId.
+ *  - `timeframe` is validated against a strict allow-list before it ever
+ *    reaches date-math or a query; invalid values fall back to a safe
+ *    default rather than being rejected with details that could aid probing,
+ *    matching the original behavior.
+ */
+async function getVendorAnalyticsHandler(req, res) {
   try {
-    const vendorDoc = await Vendor.findOne({ owner: req.user._id }).select(
-      "_id",
-    );
+    const vendorDoc = await Vendor.findOne({ owner: req.user._id }).select("_id").lean();
+ 
     if (!vendorDoc) {
       return res.status(404).json({ message: "Vendor profile not found." });
     }
-    const vendorId = vendorDoc._id;
-    const timeframe = TIMEFRAMES.includes(req.query.timeframe)
-      ? req.query.timeframe
-      : "weekly";
-
-    const { start, end, prevStart, prevEnd, bucketUnit, bucketCount } =
-      getPeriodRange(timeframe);
-    const boundaries = buildBucketBoundaries(
-      start,
-      end,
-      bucketUnit,
-      bucketCount,
-    );
-
-    const [
-      current,
-      previous,
-      performanceData,
-      walletTx,
-      walletTotals,
-      recentOrdersRaw,
-      newCustomerAgg,
-      prepTimeAgg,
-    ] = await Promise.all([
-      computePeriodStats(vendorId, start, end),
-      computePeriodStats(vendorId, prevStart, prevEnd),
-      computePerformanceSeries(vendorId, start, end, boundaries),
-      Transaction.find({ vendor: vendorId })
-        .sort({ createdAt: -1 })
-        .limit(5)
-        .lean(),
-      Transaction.aggregate([
-        { $match: { vendor: vendorId } },
-        {
-          $group: {
-            _id: "$status",
-            net: {
-              $sum: {
-                $cond: [
-                  { $eq: ["$type", "credit"] },
-                  "$amount",
-                  { $multiply: ["$amount", -1] },
-                ],
-              },
-            },
-          },
-        },
-      ]),
-      Order.find({ vendor: vendorId })
-        .sort({ createdAt: -1 })
-        .limit(4)
-        .populate("customer", "name")
-        .lean(),
-      // "New customers" = customers whose first-ever completed order with
-      // this vendor falls inside the current period.
-      Order.aggregate([
-        { $match: { vendor: vendorId, status: "completed" } },
-        { $group: { _id: "$customer", firstOrder: { $min: "$createdAt" } } },
-        { $match: { firstOrder: { $gte: start, $lt: end } } },
-        { $count: "count" },
-      ]),
-      Order.aggregate([
-        {
-          $match: {
-            vendor: vendorId,
-            status: "completed",
-            createdAt: { $gte: start, $lt: end },
-            "statusTimestamps.preparing": { $exists: true },
-            "statusTimestamps.ready": { $exists: true },
-          },
-        },
-        {
-          $group: {
-            _id: null,
-            avgMinutes: {
-              $avg: {
-                $divide: [
-                  {
-                    $subtract: [
-                      "$statusTimestamps.ready",
-                      "$statusTimestamps.preparing",
-                    ],
-                  },
-                  60000,
-                ],
-              },
-            },
-          },
-        },
-      ]),
-    ]);
-
-    const settled = walletTotals.find((g) => g._id === "success")?.net || 0;
-    const pending = walletTotals.find((g) => g._id === "pending")?.net || 0;
-    const balance = settled;
-    const available = balance - Math.max(pending, 0);
-    const avgOrderValue =
-      current.orders > 0 ? current.revenue / current.orders : 0;
-
-    res.json({
-      data: {
-        stats: {
-          revenue: {
-            label: "Total revenue",
-            total: Math.round(current.revenue * 100) / 100,
-            change: pctChange(current.revenue, previous.revenue),
-            trend: current.revenue >= previous.revenue ? "up" : "down",
-          },
-          orders: {
-            label: "Total orders",
-            total: current.orders,
-            change: pctChange(current.orders, previous.orders),
-            trend: current.orders >= previous.orders ? "up" : "down",
-          },
-          customers: {
-            label: "Active customers",
-            total: current.customers,
-            change: pctChange(current.customers, previous.customers),
-            trend: current.customers >= previous.customers ? "up" : "down",
-          },
-          rating: {
-            label: "Average rating",
-            total:
-              current.rating != null
-                ? Math.round(current.rating * 10) / 10
-                : previous.rating || 0,
-            // Absolute star difference, not a percentage — the frontend
-            // renders this one with a "★" suffix instead of "%".
-            change:
-              current.rating != null && previous.rating != null
-                ? Math.round((current.rating - previous.rating) * 10) / 10
-                : 0,
-            trend:
-              (current.rating || 0) >= (previous.rating || 0) ? "up" : "down",
-            unit: "stars",
-          },
-        },
-        wallet: {
-          balance: Math.round(balance * 100) / 100,
-          pending: Math.round(pending * 100) / 100,
-          available: Math.round(available * 100) / 100,
-          transactions: walletTx.map((t) => ({
-            id: t._id,
-            type: t.type,
-            amount: t.amount,
-            description: t.description,
-            date: t.createdAt,
-          })),
-        },
-        performanceData,
-        recentOrders: recentOrdersRaw.map((o) => ({
-          id: `#${String(o._id).slice(-4)}`,
-          customer: o.customer?.name || "Customer",
-          items: o.items?.length || 0,
-          total: o.pricing.itemsTotal,
-          status: o.status,
-          time: o.createdAt,
-        })),
-        quickStats: {
-          avgOrderValue: Math.round(avgOrderValue * 100) / 100,
-          newCustomers: newCustomerAgg[0]?.count || 0,
-          rating:
-            current.rating != null ? Math.round(current.rating * 10) / 10 : 0,
-          avgPrepTimeMinutes: prepTimeAgg[0]
-            ? Math.round(prepTimeAgg[0].avgMinutes)
-            : null,
-        },
-      },
-    });
+ 
+    const requestedTimeframe = req.query.timeframe;
+    const timeframe = isValidTimeframe(requestedTimeframe) ? requestedTimeframe : "weekly";
+ 
+    const analytics = await getVendorAnalytics(vendorDoc._id, timeframe);
+ 
+    return res.json(analytics);
   } catch (err) {
-    res
-      .status(500)
-      .json({ message: "Could not load analytics.", error: err.message });
+    // Structured internal log — includes context needed to debug, never sent to the client.
+    console.error("getVendorAnalytics failed", {
+      userId: req.user?._id,
+      timeframe: req.query?.timeframe,
+      error: err,
+    });
+ 
+    // If this project already has centralized error middleware, prefer:
+    //   return next(err);
+    // and let that middleware own the public-facing shape. Shown standalone
+    // here since the original code handled errors locally in the controller.
+    return res.status(500).json({ message: "Could not load analytics." });
   }
-};
+}
 
 // @desc   Admin: approve a vendor
 // @route  PATCH /api/vendors/:id/approve
@@ -656,6 +368,6 @@ module.exports = {
   getMyOpenStatus,
   uploadVendorLogo,
   uploadVendorCoverImage,
-  getVendorAnalytics,
+  getVendorAnalyticsHandler,
   approveVendor,
 };

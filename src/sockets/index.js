@@ -18,9 +18,30 @@ const { assignRiderToOrder } = require("../services/assignRider");
  *
  * Client flow (rider app):
  *   socket.emit('rider:location:update', { lng, lat })
- *   -> server persists it, then broadcasts to the room of the rider's active order
+ *   -> server persists it, then broadcasts to the room of every order the
+ *      rider currently has active (a rider can hold more than one, up to
+ *      maxConcurrentOrders)
  */
+
+// Set once initSockets(io) runs (from your server entrypoint). Other
+// modules that need to emit outside of a socket event handler (e.g.
+// assignRider.service.js sending 'order:assigned') retrieve it via getIO()
+// instead of importing `io` directly, since it doesn't exist until the
+// server actually starts listening.
+let ioInstance = null;
+
+function getIO() {
+  if (!ioInstance) {
+    throw new Error(
+      "getIO() called before initSockets(io) ran — check your server startup order.",
+    );
+  }
+  return ioInstance;
+}
+
 const initSockets = (io) => {
+  ioInstance = io;
+
   // Authenticate every socket connection using the same JWT as REST
   io.use((socket, next) => {
     try {
@@ -66,48 +87,50 @@ const initSockets = (io) => {
 
     socket.on("order:update-status", async ({ orderId, status }, callback) => {
       try {
-        const order = await Order.findByIdAndUpdate(
-          orderId,
-          {
-            status,
-            updatedAt: new Date(),
-          },
-          {
-            new: true,
-          },
-        );
+        if (status !== "rider_assigned") {
+          const order = await Order.findByIdAndUpdate(
+            orderId,
+            {
+              status,
+              updatedAt: new Date(),
+            },
+            {
+              new: true,
+            },
+          );
 
-        if (!order) {
-          return socket.emit("error", {
-            message: "Order not found",
+          if (!order) {
+            return socket.emit("error", {
+              message: "Order not found",
+            });
+          }
+
+          // Notify everyone viewing this order
+          io.to(`order:${orderId}`).emit("order:update", order);
+
+          // Notify the vendor dashboard
+          io.to(`vendor:${order.vendor}`).emit("order:update", order);
+
+          // Respond to the requesting client
+          callback({
+            success: true,
+            order,
           });
         }
-
-        // Notify everyone viewing this order
-        io.to(`order:${orderId}`).emit("order:update", order);
-
-        // Notify the vendor dashboard
-        io.to(`vendor:${order.vendor}`).emit("order:update", order);
 
         // The moment an order enters 'assign_riders' (e.g. vendor marks it
         // ready), kick off rider assignment immediately instead of waiting
         // on a poll. Not awaited — it does its own DB writes and emits
         // ('order:assigned' to the claimed rider) on its own time and
         // shouldn't hold up the callback below.
-        if (status === "assign_riders") {
-          assignRiderToOrder(order._id).catch((err) => {
+        if (status === "rider_assigned") {
+          assignRiderToOrder(orderId, callback).catch((err) => {
             console.error(
-              `[socket] assignRiderToOrder failed for order ${order._id}:`,
+              `[socket] assignRiderToOrder failed for order ${orderId}:`,
               err,
             );
           });
         }
-
-        // Respond to the requesting client
-        callback({
-          success: true,
-          order,
-        });
       } catch (err) {
         console.error(err);
 
@@ -117,7 +140,13 @@ const initSockets = (io) => {
       }
     });
 
-    // Rider streams live GPS coordinates while an order is active
+    // Rider streams live GPS coordinates while an order is active. There's
+    // no orderId in this payload by design (the rider app just reports
+    // "here's where I am"), so we look up which order(s) this rider is
+    // currently on and broadcast to each of those order rooms — using
+    // `currentOrders` (plural array), which is what the Rider schema
+    // actually has; a rider can hold more than one active order up to
+    // maxConcurrentOrders.
     socket.on("rider:location:update", async ({ lng, lat }) => {
       if (
         role !== "rider" ||
@@ -131,13 +160,16 @@ const initSockets = (io) => {
         { currentLocation: { type: "Point", coordinates: [lng, lat] } },
         { new: true },
       );
-      if (!rider || !rider.currentOrder) return;
+      if (!rider || !rider.currentOrders?.length) return;
 
-      io.to(`order:${orderId}`).emit("rider:location", {
-        orderId: orderId,
-        coordinates: [lng, lat],
-        updatedAt: new Date(),
-      });
+      const updatedAt = new Date();
+      for (const orderId of rider.currentOrders) {
+        io.to(`order:${orderId}`).emit("rider:location", {
+          orderId,
+          coordinates: [lng, lat],
+          updatedAt,
+        });
+      }
     });
 
     socket.on("disconnect", () => {
@@ -147,3 +179,4 @@ const initSockets = (io) => {
 };
 
 module.exports = initSockets;
+module.exports.getIO = getIO;

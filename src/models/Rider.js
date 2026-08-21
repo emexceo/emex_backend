@@ -20,7 +20,7 @@ const riderSchema = new mongoose.Schema(
     // rider might realistically handle 1-2, a car rider more. Defaulted
     // conservatively; adjust per rider (e.g. from their vehicleType) once
     // you have real capacity data to tune it against.
-    maxConcurrentOrders: { type: Number, default: 1, min: 1 },
+    maxConcurrentOrders: { type: Number, default: 100, min: 1 },
     rating: { type: Number, default: 0 },
     numDeliveries: { type: Number, default: 0 },
   },

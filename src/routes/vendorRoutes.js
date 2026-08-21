@@ -11,7 +11,7 @@ const {
   uploadVendorLogo,
   uploadVendorCoverImage,
   approveVendor,
-  getVendorAnalytics
+  getVendorAnalyticsHandler
 } = require("../controllers/vendorController");
 const { protect, authorize } = require("../middleware/auth");
 
@@ -36,7 +36,7 @@ router.post(
 
 // Public listing route
 router.get("/", getVendors);
-router.get('/me/analytics', protect, authorize('vendor'), getVendorAnalytics);
+router.get('/me/analytics', protect, authorize('vendor'), getVendorAnalyticsHandler);
 
 // Parameterized route goes LAST among GETs on this path shape
 router.get("/:id", getVendorById);

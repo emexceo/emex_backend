@@ -1,26 +1,11 @@
-const nodemailer = require("nodemailer");
+const Resend = require("resend");
 
 const sendEmail = async ({ to, subject, html }) => {
-  
-  const transporter = nodemailer.createTransport({
-    host: process.env.SMTP_HOST,
-    port: Number(process.env.SMTP_PORT),
-    secure: true,
-    auth: {
-      user: process.env.SMTP_USER,
-      pass: process.env.SMTP_PASS,
-    },
-  });
+  const key = process.env.RESEND_EMAIL_KEY
+  const resend = new Resend(key);
 
-  try {
-    await transporter.verify();
-    console.log("SMTP connected");
-  } catch (err) {
-    console.error(err);
-  }
-
-  await transporter.sendMail({
-    from: `"${process.env.APP_NAME || "App"}" <${process.env.SMTP_FROM || process.env.SMTP_USER}>`,
+  resend.emails.send({
+    from: "onboarding@resend.dev",
     to,
     subject,
     html,

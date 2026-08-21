@@ -42,7 +42,6 @@ const setAvailability = asyncHandler(async (req, res) => {
   res.json({ success: true, data: { isAvailable: rider.isAvailable } });
 });
 
-
 // @desc   Get the rider's dashboard: lifetime stats + wallet + capacity
 // @route  GET /api/riders/me/dashboard
 // @access Private (rider)
@@ -149,18 +148,26 @@ const advanceOrderStatus = asyncHandler(async (req, res) => {
 
   const nextStatus = RIDER_FLOW[currentIndex + 1];
   order.status = nextStatus;
+  if (!order.statusTimestamps) order.statusTimestamps = {}; // guard: undefined until the first status write ever touches it
   order.statusTimestamps[nextStatus] = new Date();
+  order.markModified('statusTimestamps'); // Mongoose doesn't auto-detect nested mutations on Mixed/Object-typed fields — without this, the timestamp can silently fail to persist even though the crash above is fixed
   await order.save();
 
   if (nextStatus === 'delivered') {
-    // Free up exactly this order's slot — the rider may still have other
-    // active deliveries in currentOrders, so this is a $pull of one id,
-    // not a reset. isAvailable is untouched: capacity (currentOrders vs
+    // Free up exactly this order's slot AND bump the lifetime count in one
+    // atomic write — doing these as two separate operations (a $pull then
+    // a read-modify-write .save() of numDeliveries) leaves a window where
+    // a concurrent request against the same rider could race the
+    // increment. isAvailable is untouched: capacity (currentOrders vs
     // maxConcurrentOrders), not the online/offline toggle, is what gates
     // further assignment now.
-    await Rider.updateOne({ _id: rider._id }, { $pull: { currentOrders: order._id } });
-    rider.numDeliveries += 1;
-    await rider.save();
+    await Rider.updateOne(
+      { _id: rider._id },
+      {
+        $pull: { currentOrders: order._id },
+        $inc: { numDeliveries: 1 },
+      },
+    );
 
     if (order.riderPayout > 0) {
       await Transaction.create({
