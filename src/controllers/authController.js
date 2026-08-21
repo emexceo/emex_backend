@@ -54,7 +54,7 @@ const registerUser = asyncHandler(async (req, res) => {
   const rawToken = user.generateVerificationToken();
   await user.save({ validateBeforeSave: false });
 
-  const verifyUrl = `${process.env.CLIENT_URL}/api/auth/verify-email/${rawToken}`;
+  const verifyUrl = `${process.env.BACKEND_URL}/api/auth/verify-email/${rawToken}`;
 
   let subject;
   let html;
