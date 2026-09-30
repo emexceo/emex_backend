@@ -13,7 +13,6 @@ const { renderStatusPage, CLIENT_URL } = require('../utils/statusPage');
 // @access Public
 const registerUser = asyncHandler(async (req, res) => {
   const { name, email, phone, password, role, businessName, businessType, vehicleType } = req.body;
-
   const resolvedRole = role && ['vendor', 'rider'].includes(role) ? role : 'customer';
 
   const userExists = await User.findOne({ email });
@@ -38,7 +37,7 @@ const registerUser = asyncHandler(async (req, res) => {
   });
 
   if (user.role === 'vendor') {
-    await Vendor.create({
+     await Vendor.create({
       owner: user._id,
       businessName,
       type: businessType,
@@ -55,18 +54,19 @@ const registerUser = asyncHandler(async (req, res) => {
   await user.save({ validateBeforeSave: false });
 
   const verifyUrl = `${process.env.BACKEND_URL}/api/auth/verify-email/${rawToken}`;
+  console.log(verifyUrl)
 
   let subject;
   let html;
 
   if (user.role === 'vendor') {
-    subject = `Verify your email to list ${businessName} on Ember 🏪`;
+    subject = `Verify your email to list ${businessName} on Emexstores 🏪`;
     html = vendorVerificationEmail({ name: user.name, businessName, verifyUrl });
   } else if (user.role === 'rider') {
-    subject = 'Verify your email to start earning with Ember 🏍️';
+    subject = 'Verify your email to start earning with Emexstores 🏍️';
     html = riderVerificationEmail({ name: user.name, verifyUrl });
   } else {
-    subject = 'Verify your email address to get started with Ember 🔥';
+    subject = 'Verify your email address to get started with Emexstores 🔥';
     html = verificationEmail({ name: user.name, verifyUrl });
   }
 
@@ -130,13 +130,12 @@ const verifyEmail = async (req, res) => {
       renderStatusPage({
         success: true,
         title: 'Email verified 🎉',
-        message: `Welcome, ${user.name.split(' ')[0]}! Your account is now active. You can log in and start exploring Ember.`,
+        message: `Welcome, ${user.name.split(' ')[0]}! Your account is now active. You can log in and start exploring Emexstores.`,
         ctaUrl: `${CLIENT_URL}/login`,
         ctaLabel: 'Go to login',
       })
     );
   } catch (err) {
-    console.error('Email verification failed:', err.message);
     return res.status(500).send(
       renderStatusPage({
         success: false,

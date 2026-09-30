@@ -46,13 +46,13 @@ const getOwnedVendorOrFail = async (userId) => {
 const createMenuItem = asyncHandler(async (req, res) => {
   const vendor = await getOwnedVendorOrFail(req.user._id);
 
-  const { name, description, imageUrl, category, price, optionGroups, tags } =
+  const { name, description, image, category, price, optionGroups, tags } =
     req.body;
   const item = await MenuItem.create({
     vendor: vendor._id,
     name,
     description,
-    imageUrl,
+    image,
     category,
     price,
     optionGroups,

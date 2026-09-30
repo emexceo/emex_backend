@@ -13,7 +13,7 @@ const { getVendorAnalytics } = require("../services/analystics");
 // Mirrors the frontend's TABS type values exactly — restaurant, lounge,
 // spot ("Local spot"), grocery, mall. Anything else is rejected rather than
 // silently passed into the Mongo filter.
-const VENDOR_TYPES = ["restaurant", "lounge", "local spot", "grocery", "mall"];
+const VENDOR_TYPES = ["restaurant", "local spot", "grocery", "mall"];
 
 const DEFAULT_RADIUS_KM = 10;
 const MAX_RADIUS_KM = 50; // guards against someone passing radius=99999 and scanning the whole collection

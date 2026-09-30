@@ -29,7 +29,7 @@ const wrapper = (content) => `
               <td align="center" style="padding: 32px 32px 16px 32px;">
                 <div style="display:inline-flex; align-items:center; gap:8px;">
                   <span style="font-size: 26px;">🔥</span>
-                  <span style="font-family: Georgia, 'Fraunces', serif; font-size: 24px; font-weight: 600; color:${BRAND.text}; letter-spacing: 0.5px;">Ember</span>
+                  <span style="font-family: Georgia, 'Fraunces', serif; font-size: 24px; font-weight: 600; color:${BRAND.text}; letter-spacing: 0.5px;">Emexstores</span>
                 </div>
               </td>
             </tr>
@@ -45,7 +45,7 @@ const wrapper = (content) => `
             <tr>
               <td style="padding: 20px 32px; border-top: 1px solid ${BRAND.border};">
                 <p style="margin:0; font-size: 12px; color: ${BRAND.textMuted}77; text-align:center; line-height:1.6;">
-                  You're receiving this email because an account was created with this address on Ember.<br />
+                  You're receiving this email because an account was created with this address on Emexstores.<br />
                   If this wasn't you, you can safely ignore this email.
                 </p>
               </td>
@@ -53,7 +53,7 @@ const wrapper = (content) => `
 
           </table>
           <p style="margin: 20px 0 0 0; font-size: 12px; color: ${BRAND.textMuted}55; text-align:center;">
-            © ${new Date().getFullYear()} Ember. All rights reserved.
+            © ${new Date().getFullYear()} Emexstores. All rights reserved.
           </p>
         </td>
       </tr>
@@ -89,7 +89,7 @@ const fallbackLink = (url) => `
 const verificationEmail = ({ name, verifyUrl }) =>
   wrapper(`
     <h1 style="margin:0 0 4px 0; font-family: Georgia, 'Fraunces', serif; font-size: 20px; color:${BRAND.text};">
-      Welcome to Ember, ${name.split(" ")[0]} 👋
+      Welcome to Emexstores, ${name.split(" ")[0]} 👋
     </h1>
     <p style="margin: 12px 0 0 0; font-size: 14px; line-height: 1.6; color:${BRAND.textMuted};">
       You're one step away from ordering from your favourite spots. Please confirm this is your email address to activate your account.
@@ -111,7 +111,7 @@ const vendorVerificationEmail = ({ name, businessName, verifyUrl }) =>
       Let's get ${businessName} listed 🏪
     </h1>
     <p style="margin: 12px 0 0 0; font-size: 14px; line-height: 1.6; color:${BRAND.textMuted};">
-      Hi ${name.split(" ")[0]}, thanks for choosing Ember to grow your business. Verify your email
+      Hi ${name.split(" ")[0]}, thanks for choosing Emexstores to grow your business. Verify your email
       to unlock your vendor dashboard, where you'll set up your menu, manage incoming orders, and
       track your earnings.
     </p>
@@ -133,7 +133,7 @@ const riderVerificationEmail = ({ name, verifyUrl }) =>
       Ready to start earning, ${name.split(" ")[0]}? 🏍️
     </h1>
     <p style="margin: 12px 0 0 0; font-size: 14px; line-height: 1.6; color:${BRAND.textMuted};">
-      You're almost set to start delivering with Ember. Verify your email to activate your rider
+      You're almost set to start delivering with Emexstores. Verify your email to activate your rider
       account, go online, and start receiving delivery requests near you.
     </p>
 

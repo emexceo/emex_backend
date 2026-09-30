@@ -1,45 +1,87 @@
 /**
- * Forward geocodes a plain-text address into GeoJSON-ready coordinates
- * using OpenStreetMap's free Nominatim API.
+ * Forward geocodes a plain-text address into coordinates
+ * using OpenStreetMap's Nominatim API.
  *
- * Returns null on failure rather than throwing, so a bad/incomplete address
- * doesn't block the rest of a profile update — the vendor keeps their old
- * coordinates and can retry with a clearer address.
+ * Returns null on failure so geocoding problems do not block
+ * vendor/profile updates.
  */
+
 const geocodeAddress = async (address) => {
-  if (!address || !address.trim()) return null;
+  if (!address || !address.trim()) {
+    return null;
+  }
+
+  const controller = new AbortController();
+
+  // Don't allow an external API to hold the request indefinitely.
+  const timeout = setTimeout(() => {
+    controller.abort();
+  }, 10000);
 
   try {
-    const res = await fetch(
-      `https://nominatim.openstreetmap.org/search?format=json&q=${encodeURIComponent(
-        address
-      )}&limit=1`,
-      {
-        headers: {
-          // Nominatim's usage policy requires a descriptive User-Agent
-          // identifying the application making requests.
-          'User-Agent': 'EmberApp/1.0 (contact@yourdomain.com)',
-        },
-      }
+    const url = new URL(
+      "https://nominatim.openstreetmap.org/search"
     );
 
-    if (!res.ok) return null;
+    url.searchParams.set("format", "json");
+    url.searchParams.set("q", address.trim());
+    url.searchParams.set("limit", "1");
+    url.searchParams.set("countrycodes", "ng");
+
+    const res = await fetch(url, {
+      method: "GET",
+      signal: controller.signal,
+      headers: {
+        "User-Agent": "EmberStores/1.0 (support@emexstores.com)",
+        Accept: "application/json",
+      },
+    });
+
+    if (!res.ok) {
+      console.error(
+        `Nominatim returned HTTP ${res.status}: ${res.statusText}`
+      );
+
+      return null;
+    }
 
     const results = await res.json();
-    if (!results.length) return null;
 
-    const lat = parseFloat(results[0].lat);
-    const lng = parseFloat(results[0].lon);
+    if (!Array.isArray(results) || results.length === 0) {
+      console.log(`No coordinates found for: ${address}`);
+      return null;
+    }
 
-    if (Number.isNaN(lat) || Number.isNaN(lng)) return null;
+    const lat = Number(results[0].lat);
+    const lng = Number(results[0].lon);
 
-    console.log(lat, lng)
+    if (!Number.isFinite(lat) || !Number.isFinite(lng)) {
+      console.error("Invalid coordinates returned by Nominatim");
+      return null;
+    }
 
-    return { lat, lng };
+    return {
+      lat,
+      lng,
+    };
   } catch (err) {
-    console.error('Geocoding failed:', err.message);
+    if (err.name === "AbortError") {
+      console.error(
+        `Geocoding timeout for address: ${address}`
+      );
+    } else {
+      console.error(
+        `Geocoding failed for "${address}":`,
+        err.message
+      );
+    }
+
     return null;
+  } finally {
+    clearTimeout(timeout);
   }
 };
 
-module.exports = { geocodeAddress };
+module.exports = {
+  geocodeAddress,
+};

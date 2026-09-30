@@ -9,7 +9,7 @@ const BRAND = {
   orangeLight: '#FF9757',
 };
 
-const CLIENT_URL = "http://localhost:5173";
+const CLIENT_URL = "https://ember-client-khew.vercel.app";
 
 const button = (url, label) => `
   <a href="${url}"
@@ -28,7 +28,7 @@ const renderStatusPage = ({ success, title, message, ctaUrl, ctaLabel }) => `
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>${title} · Ember</title>
+    <title>${title} · Emexstores</title>
   </head>
   <body style="margin:0; padding:0; min-height:100vh; display:flex; align-items:center; justify-content:center; background-color:${BRAND.bg}; background-image: radial-gradient(circle at 30% 20%, rgba(255,122,41,0.25), transparent 60%); font-family: 'Segoe UI', Helvetica, Arial, sans-serif;">
     <div style="width:100%; max-width:400px; margin:24px; padding:32px; background-color:${BRAND.cardBg}; border:1px solid ${BRAND.border}; border-radius:16px; text-align:center; box-shadow: 0 20px 60px rgba(0,0,0,0.35);">

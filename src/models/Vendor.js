@@ -10,7 +10,7 @@ const vendorSchema = new mongoose.Schema(
     businessName: { type: String, required: true, trim: true },
     type: {
       type: String,
-      enum: ["restaurant", "grocery", "local spot", "lounge", "mall"], // 'spot' = pharmacy, bakery, misc local shop, etc.
+      enum: ["restaurant", "grocery", "local spot", "mall"], // 'spot' = pharmacy, bakery, misc local shop, etc.
       required: true,
     },
     description: { type: String, trim: true },
@@ -32,11 +32,9 @@ const vendorSchema = new mongoose.Schema(
       type: {
         type: String,
         enum: ["Point"],
-        default: "Point",
       },
       coordinates: {
         type: [Number], // [lng, lat]
-        default: undefined,
       },
     },
 

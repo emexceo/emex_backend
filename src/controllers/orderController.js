@@ -105,7 +105,7 @@ const getOrderQuote = asyncHandler(async (req, res) => {
   const { vendorId, items, orderType, coords } = req.body;
 
   const vendor = await Vendor.findById(vendorId);
-  if (!vendor || !vendor.isApproved) {
+  if (!vendor) {
     res.status(404);
     throw new Error("Vendor not found");
   }
@@ -142,20 +142,44 @@ const getOrderQuote = asyncHandler(async (req, res) => {
   });
 });
 
+// Keep your existing imports (asyncHandler, Vendor, Order, Transaction,
+// priceItems, priceDistance, calculateDeliveryFee, calculateServiceFee,
+// generatePickupCode, emitOrderUpdate, verifyTransaction).
+
+const PAYMENT_METHODS = ["paystack", "cash_on_delivery"];
+
 // @desc   Place a new order
 // @route  POST /api/orders
 // @access Private (customer)
 const placeOrder = asyncHandler(async (req, res) => {
   const { vendorId, items, orderType, deliveryAddress, payment } = req.body;
-  let pickUpCode;
-  let coords;
 
-  if (orderType !== "pickup") {
-    ({ coords } = deliveryAddress);
+  // --- Basic validation (cheap checks first, before any DB/network work) ---
+  if (!["delivery", "pickup"].includes(orderType)) {
+    res.status(400);
+    throw new Error("Order type must be either delivery or pickup");
+  }
+  if (!Array.isArray(items) || items.length === 0) {
+    res.status(400);
+    throw new Error("Order must contain at least one item");
   }
 
+  const isPickup = orderType === "pickup";
+  if (!isPickup && !deliveryAddress) {
+    res.status(400);
+    throw new Error("A delivery address is required for delivery orders");
+  }
+  const coords = isPickup ? undefined : deliveryAddress.coords;
+
+  const method = payment?.provider || "cash_on_delivery";
+  if (!PAYMENT_METHODS.includes(method)) {
+    res.status(400);
+    throw new Error("Unsupported payment method");
+  }
+
+  // --- Vendor ---
   const vendor = await Vendor.findById(vendorId);
-  if (!vendor || !vendor.isApproved) {
+  if (!vendor) {
     res.status(404);
     throw new Error("Vendor not found");
   }
@@ -163,11 +187,8 @@ const placeOrder = asyncHandler(async (req, res) => {
     res.status(400);
     throw new Error("This vendor is currently closed");
   }
-  if (!items || items.length === 0) {
-    res.status(400);
-    throw new Error("Order must contain at least one item");
-  }
 
+  // --- Pricing (always recomputed server-side from the DB) ---
   let itemsTotal, orderItems;
   try {
     ({ itemsTotal, orderItems } = await priceItems(vendor, items));
@@ -190,46 +211,58 @@ const placeOrder = asyncHandler(async (req, res) => {
   const discount = 0;
   const total = itemsTotal + deliveryFee + serviceFee - discount;
 
-  if (orderType === "pickup") {
-    pickUpCode = generatePickupCode(7);
-  }
+  const pickUpCode = isPickup ? generatePickupCode(7) : undefined;
 
   // --- Payment ---
-  const method = payment?.provider || "cash_on_delivery";
   let paymentDoc = { method, status: "pending" };
+  let transaction = null;
 
-  if (method === "korapay") {
-    if (!payment?.reference) {
+  if (method === "paystack") {
+    const reference = payment?.reference;
+    if (!reference || typeof reference !== "string") {
       res.status(400);
-      throw new Error(
-        "A payment reference is required for this payment method",
-      );
+      throw new Error("A payment reference is required for this payment method");
     }
 
-    // A reference should only ever back one order.
-    const alreadyUsed = await Order.findOne({
-      "payment.reference": payment.reference,
-    });
-    if (alreadyUsed) {
+    // A reference should only ever back one order. (The unique index on
+    // payment.reference is the real guarantee; this just fails fast.)
+    if (await Order.exists({ "payment.reference": reference })) {
       res.status(409);
       throw new Error("This payment reference has already been used");
     }
 
+    // Ask Paystack directly; never trust the frontend callback.
     let verified;
     try {
-      verified = await verifyTransaction(payment.reference);
+      verified = await verifyTransaction(reference);
     } catch (err) {
+      console.error("Paystack verification failed:", err.message);
       res.status(502);
       throw new Error(
-        "Could not verify payment with Korapay. Please try again shortly.",
+        "Could not verify payment with Paystack. Please try again shortly.",
       );
     }
 
-    // Small tolerance for rounding differences.
-    const amountMatches = Math.abs(verified.amount - total) < 1;
+    if (verified.status !== "success") {
+      const stillProcessing = ["ongoing", "pending", "processing"].includes(
+        verified.status,
+      );
+      res.status(stillProcessing ? 409 : 402);
+      throw new Error(
+        stillProcessing
+          ? "Your payment is still being processed. Please wait a moment and try again."
+          : "Payment was not successful. Please try again.",
+      );
+    }
 
-    if (verified.status === "success" && !amountMatches) {
-      // Paid, but not the right amount — don't silently accept it.
+    // Paid, but is it the right amount? Compare in kobo to avoid float issues.
+    if (
+      verified.currency !== "NGN" ||
+      verified.amountKobo !== Math.round(total * 100)
+    ) {
+      console.error(
+        `Paystack amount mismatch for ${reference}: paid ${verified.amountKobo} kobo, expected ${Math.round(total * 100)}`,
+      );
       res.status(400);
       throw new Error(
         "The amount paid does not match the order total. Please contact support.",
@@ -237,48 +270,79 @@ const placeOrder = asyncHandler(async (req, res) => {
     }
 
     paymentDoc = {
-      method: "korapay",
-      status:
-        verified.status === "success" && amountMatches ? "paid" : "pending",
-      reference: payment.reference,
+      method,
+      status: "paid",
+      reference,
       amount: total,
-      currency: verified.currency || "NGN",
+      currency: "NGN",
     };
+
+    // The webhook and this request race each other; whichever arrives first
+    // creates the Transaction record, the other reuses it. Adjust the fields
+    // below to match your Transaction schema.
+    transaction = await Transaction.findOneAndUpdate(
+      { reference },
+      {
+        $setOnInsert: {
+          reference,
+          provider: "paystack",
+          amount: total,
+          currency: "NGN",
+          status: "success",
+        },
+      },
+      { upsert: true, new: true },
+    );
   }
 
-  let transaction = await Transaction.findOne({
-    reference: payment.reference,
-  });
-
-  if (transaction) {
-    const order = await Order.create({
+  // --- Create the order ---
+  let order;
+  try {
+    order = await Order.create({
       customer: req.user._id,
       vendor: vendor._id,
       orderType,
       items: orderItems,
-      deliveryAddress,
+      deliveryAddress: isPickup ? undefined : deliveryAddress,
       pricing: { itemsTotal, deliveryFee, serviceFee, discount, total },
       payment: paymentDoc,
       status: "pending",
       statusHistory: [{ status: "pending", changedAt: new Date() }],
       pickupcode: pickUpCode,
-      delivery: orderType === "pickup" ? false : true,
+      delivery: !isPickup,
     });
-
-    transaction.user = req.user._id
-    transaction.order = order._id
-    transaction.vendor = vendorId
-    await transaction.save();
-
-    emitOrderUpdate(req, order);
-    // Notify the vendor's dashboard room of a new incoming order
-    const io = req.app.get("io");
-    if (io) io.to(`vendor:${vendor._id}`).emit("order:new", order);
-
-    return res.status(201).json({ success: true, data: order });
-  } else {
-    return res.status(404).json({success: false, message: "No payment found for order"})
+  } catch (err) {
+    // Two requests with the same reference got past the check above at the
+    // same time; the unique index let only one through.
+    if (err.code === 11000) {
+      res.status(409);
+      throw new Error("This payment reference has already been used");
+    }
+    throw err;
   }
+
+  // Link the payment record to the order. The order already exists and is
+  // paid for, so a failure here is logged rather than failing the request.
+  if (transaction) {
+    try {
+      transaction.user = req.user._id;
+      transaction.order = order._id;
+      transaction.vendor = vendor._id;
+      await transaction.save();
+    } catch (err) {
+      console.error(
+        `Could not link transaction ${transaction.reference} to order ${order._id}:`,
+        err.message,
+      );
+    }
+  }
+
+  emitOrderUpdate(req, order);
+  // Notify the vendor's dashboard room of a new incoming order
+  const io = req.app.get("io");
+  if (io) io.to(`vendor:${vendor._id}`).emit("order:new", order);
+
+  return res.status(201).json({ success: true, data: order });
 });
 
 // @desc   Get logged-in customer's orders

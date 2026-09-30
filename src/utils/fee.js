@@ -12,8 +12,8 @@ const PER_KM_RATE = 100; // NGN per km beyond the base
 const MIN_DELIVERY_FEE = 500;
 const MAX_DELIVERY_FEE = 3000;
 
-const SERVICE_FEE_RATE = 0.05; // 5% of items subtotal
-const MIN_SERVICE_FEE = 100;
+const SERVICE_FEE_RATE = 0.10; // 5% of items subtotal
+const MIN_SERVICE_FEE = 200;
 const MAX_SERVICE_FEE = 1500;
 
 function calculateDeliveryFee({ orderType, distanceKm }) {
