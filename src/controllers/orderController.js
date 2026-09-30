@@ -260,6 +260,7 @@ const placeOrder = asyncHandler(async (req, res) => {
       verified.currency !== "NGN" ||
       verified.amountKobo !== Math.round(total * 100)
     ) {
+      console.log(verified.amountKobo, total)
       console.error(
         `Paystack amount mismatch for ${reference}: paid ${verified.amountKobo} kobo, expected ${Math.round(total * 100)}`,
       );

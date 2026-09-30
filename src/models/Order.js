@@ -87,8 +87,8 @@ const orderSchema = new mongoose.Schema(
     payment: {
       method: {
         type: String,
-        enum: ["korapay", "cash_on_delivery"],
-        default: "korapay",
+        enum: ["paystack", "cash_on_delivery"],
+        default: "paystack",
       },
       status: {
         type: String,

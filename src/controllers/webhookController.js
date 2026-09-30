@@ -1,104 +1,159 @@
-const crypto = require('crypto');
+const mongoose = require('mongoose');
 const Transaction = require('../models/Transaction');
 const User = require('../models/User');
-
-const KORAPAY_SECRET_KEY = process.env.KORAPAY_SECRET_KEY;
+// The helper from the Paystack service module (HMAC-SHA512 check). Adjust the path.
+const { isValidWebhookSignature } = require('../services/korapayService');
 
 /**
- * Korapay signs webhooks with an HMAC-SHA256 of the `data` object only,
- * using your secret key, in the `x-korapay-signature` header.
- * https://developers.korapay.com/docs/webhooks
+ * Paystack signs the RAW request body (HMAC-SHA512, your secret key) and
+ * sends the result in the `x-paystack-signature` header. Re-serialising a
+ * parsed body can change whitespace/key order and break the match, so this
+ * route must keep the raw bytes. Either:
+ *   - mount `express.raw({ type: 'application/json' })` on this route, or
+ *   - use `express.json({ verify: (req, _res, buf) => { req.rawBody = buf; } })`
+ * Both are supported below.
  */
-function isValidKorapaySignature(req) {
-  const signature = req.headers['x-korapay-signature'];
-  if (!signature) return false;
-
-  const expected = crypto
-    .createHmac('sha256', KORAPAY_SECRET_KEY)
-    .update(JSON.stringify(req.body.data))
-    .digest('hex');
-
-  const a = Buffer.from(expected);
-  const b = Buffer.from(signature);
-  return a.length === b.length && crypto.timingSafeEqual(a, b);
+function getRawBody(req) {
+  if (Buffer.isBuffer(req.rawBody)) return req.rawBody;
+  if (Buffer.isBuffer(req.body)) return req.body;
+  return null;
 }
 
-// @desc   Korapay payment webhook. Normally just resolves the Transaction
-//         row created via POST /api/transactions when payment was
-//         initiated — but if a successful charge arrives with no matching
-//         row (e.g. createTransaction was never called, or failed), this
-//         inserts one so a completed payment is never left unrecorded.
-// @route  POST /api/webhooks/korapay
+/** Reads a value out of the `metadata.custom_fields` the checkout sends. */
+function getCustomField(metadata, name) {
+  const fields = metadata?.custom_fields;
+  if (!Array.isArray(fields)) return undefined;
+  return fields.find((f) => f?.variable_name === name)?.value;
+}
+
+/** Best-effort link from the payer's email back to a user. */
+async function findUserId(email) {
+  if (!email) return null;
+  const user = await User.findOne({ email: email.toLowerCase() }).select('_id');
+  return user?._id ?? null;
+}
+
+/**
+ * Resolves the Transaction for a successful charge. Normally the row doesn't
+ * exist yet (or was just created by POST /api/orders), so this inserts one if
+ * needed, and is safe to run repeatedly (Paystack retries, and this races
+ * with placeOrder).
+ */
+async function handleChargeSuccess(data) {
+  const { reference } = data;
+
+  if (data.status !== 'success') {
+    console.warn(`charge.success with status "${data.status}" for ${reference}; ignoring`);
+    return;
+  }
+
+  let transaction = await Transaction.findOne({ reference });
+
+  if (!transaction) {
+    const vendorId = getCustomField(data.metadata, 'vendor_id');
+
+    try {
+      await Transaction.create({
+        user: await findUserId(data.customer?.email),
+        vendor: mongoose.isValidObjectId(vendorId) ? vendorId : undefined,
+        type: 'order_payment',
+        order: null, // linked later by POST /api/orders
+        amount: data.amount / 100, // Paystack sends kobo
+        currency: data.currency || 'NGN',
+        method: 'paystack', // add 'paystack' to your Transaction method enum
+        status: 'completed',
+        reference,
+        confirmedAt: new Date(),
+        metadata: {
+          paystackEvent: 'charge.success',
+          paystackStatus: data.status,
+          paystackId: data.id,
+          channel: data.channel, // card, bank, ussd, qr, mobile_money, bank_transfer...
+          insertedByWebhook: true,
+        },
+      });
+      return;
+    } catch (err) {
+      // placeOrder (or a concurrent retry) created it between our read and
+      // write. That's fine, fall through and resolve the existing row.
+      if (err.code !== 11000) throw err;
+      transaction = await Transaction.findOne({ reference });
+      if (!transaction) throw err;
+    }
+  }
+
+  // Idempotent: already resolved, nothing to do.
+  if (transaction.status === 'completed' || transaction.status === 'failed') return;
+
+  // Compare in kobo to avoid float issues.
+  const amountMatches =
+    Math.round(transaction.amount * 100) === data.amount &&
+    data.currency === (transaction.currency || 'NGN');
+
+  if (!amountMatches) {
+    console.warn(
+      `Paystack amount mismatch for ${reference}: paid ${data.amount} ${data.currency}, expected ${Math.round(transaction.amount * 100)} kobo`,
+    );
+  }
+
+  transaction.status = amountMatches ? 'completed' : 'failed';
+  if (amountMatches) transaction.confirmedAt = new Date();
+  transaction.metadata = {
+    ...transaction.metadata,
+    paystackEvent: 'charge.success',
+    paystackStatus: data.status,
+    paystackId: data.id,
+    channel: data.channel,
+    verifiedAmount: data.amount / 100,
+    currency: data.currency,
+  };
+  await transaction.save();
+}
+
+// @desc   Paystack payment webhook. Resolves (or records) the Transaction for
+//         a successful charge so a completed payment is never left unrecorded.
+// @route  POST /api/webhooks/paystack
 // @access Public (signature-verified, not session-authenticated)
-const handleKorapayWebhook = async (req, res) => {
-  if (!isValidKorapaySignature(req)) {
-    console.warn('Rejected Korapay webhook with invalid signature');
+const handlePaystackWebhook = async (req, res) => {
+  const rawBody = getRawBody(req);
+  if (!rawBody) {
+    // Setup problem, not a bad request: every webhook would fail the same way.
+    console.error(
+      'Paystack webhook: raw body unavailable. Mount express.raw() on this route or capture req.rawBody via express.json({ verify }).',
+    );
+    return res.status(500).json({ success: false, message: 'Webhook misconfigured' });
+  }
+
+  if (!isValidWebhookSignature(rawBody, req.headers['x-paystack-signature'])) {
+    console.warn('Rejected Paystack webhook with invalid signature');
     return res.status(401).json({ success: false, message: 'Invalid signature' });
   }
 
-  // Ack immediately so Korapay doesn't retry — do the work after responding.
-  res.status(200).json({ success: true });
+  let payload;
+  try {
+    payload = JSON.parse(rawBody.toString('utf8'));
+  } catch {
+    return res.status(400).json({ success: false, message: 'Invalid JSON' });
+  }
 
-  const event = req.body.event; // e.g. 'charge.success', 'charge.failed'
-  const charge = req.body.data;
+  const { event, data } = payload;
 
-  if (!charge?.reference) return;
-
-  
-
-  const isSuccess = event === 'charge.success' && charge.status === 'success';
+  // Only successful charges matter here. Acknowledge everything else so
+  // Paystack doesn't keep retrying events we don't handle.
+  if (event !== 'charge.success' || !data?.reference) {
+    return res.status(200).json({ success: true });
+  }
 
   try {
-    const existing = await Transaction.findOne({ reference: charge.reference });
-
-    if (existing) {
-      // Idempotent: already resolved, nothing to do.
-      if (existing.status === 'completed' || existing.status === 'failed') return;
-
-      const amountMatches = Math.abs(charge.amount - existing.amount) < 1;
-      const finalStatus = isSuccess && amountMatches ? 'completed' : 'failed';
-
-      existing.status = finalStatus;
-      if (finalStatus === 'completed') existing.confirmedAt = new Date();
-      existing.metadata = {
-        ...existing.metadata,
-        korapayEvent: event,
-        korapayStatus: charge.status,
-        verifiedAmount: charge.amount,
-        currency: charge.currency,
-      };
-      await existing.save();
-      return;
-    }
-
-    // No row yet. Only worth inserting for a genuine success — a webhook
-    // for a charge that never had a transaction AND failed isn't something
-    // we can usefully record (no order, no amount context to trust).
-    if (!isSuccess) {
-      console.warn(`Webhook for unknown reference (no existing transaction): ${charge.reference}`);
-      return;
-    }
-
-    await Transaction.create({
-      user: null,
-      type: 'order_payment',
-      order: null, // unknown at this point — link it manually if you can trace it back
-      amount: charge.amount,
-      currency: charge.currency || 'NGN',
-      method: charge.payment, // no 'korapay' option in your enum yet — add one if you want this distinguished from generic card payments
-      status: charge.status,
-      reference: charge.reference,
-      confirmedAt: new Date(),
-      metadata: {
-        korapayEvent: event,
-        korapayStatus: charge.status,
-        insertedByWebhook: true, // flags that this bypassed the normal createTransaction path
-      },
-    });
-
+    await handleChargeSuccess(data);
+    return res.status(200).json({ success: true });
   } catch (err) {
-    console.error('Error processing Korapay webhook:', err);
+    // A non-2xx response makes Paystack retry (every few minutes at first,
+    // then hourly, for up to 72 hours), which is what we want for a DB error.
+    // handleChargeSuccess is idempotent, so retries are safe.
+    console.error('Error processing Paystack webhook:', err);
+    return res.status(500).json({ success: false });
   }
 };
 
-module.exports = { handleKorapayWebhook };
+module.exports = { handlePaystackWebhook };

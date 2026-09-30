@@ -29,7 +29,7 @@ app.use('/api/menu', menuRoutes);
 app.use('/api/orders', orderRoutes);
 app.use('/api/riders', riderRoutes);
 app.use("/api/transactions", transactionRoutes)
-app.use("/api/korapay", korapayRoutes)
+app.use("/api/paystack", korapayRoutes)
 
 app.use(notFound);
 app.use(errorHandler);
