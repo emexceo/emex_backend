@@ -18,7 +18,15 @@ const allowedOrigins = (process.env.CLIENT_URLS || '').split(',').map((s) => s.t
 app.use(cors({ origin: '*', credentials: true }));
 app.use(helmet());
 app.use(express.json());
-app.use(express.urlencoded({extended: false}));
+app.use(
+  express.json({
+    verify: (req, res, buf) => {
+      req.rawBody = buf;
+    },
+  })
+);
+
+app.use(express.urlencoded({ extended: true }))
 if (process.env.NODE_ENV !== 'production') app.use(morgan('dev'));
 
 app.get('/api/health', (req, res) => res.json({ success: true, message: 'API is healthy' }));

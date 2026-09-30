@@ -235,6 +235,7 @@ const placeOrder = asyncHandler(async (req, res) => {
     let verified;
     try {
       verified = await verifyTransaction(reference);
+      console.log(verified)
     } catch (err) {
       console.error("Paystack verification failed:", err.message);
       res.status(502);
