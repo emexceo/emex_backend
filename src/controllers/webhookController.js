@@ -116,6 +116,7 @@ async function handleChargeSuccess(data) {
 // @access Public (signature-verified, not session-authenticated)
 const handlePaystackWebhook = async (req, res) => {
   const rawBody = getRawBody(req);
+  console.log(rawBody)
   if (!rawBody) {
     // Setup problem, not a bad request: every webhook would fail the same way.
     console.error(
