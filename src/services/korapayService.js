@@ -52,4 +52,21 @@ async function verifyTransaction(reference) {
   };
 }
 
-module.exports = { verifyTransaction };
+/**
+ * Validates that a webhook really came from Paystack. Pass the RAW request
+ * body (a Buffer or string, not the parsed JSON) and the value of the
+ * `x-paystack-signature` header.
+ */
+function isValidWebhookSignature(rawBody, signature) {
+  if (!signature) return false;
+  const expected = crypto
+    .createHmac("sha512", PAYSTACK_SECRET_KEY)
+    .update(rawBody)
+    .digest("hex");
+
+  const a = Buffer.from(expected);
+  const b = Buffer.from(signature);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+module.exports = { verifyTransaction, isValidWebhookSignature };
