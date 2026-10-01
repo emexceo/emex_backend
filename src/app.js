@@ -17,8 +17,13 @@ const app = express();
 const allowedOrigins = (process.env.CLIENT_URLS || '').split(',').map((s) => s.trim()).filter(Boolean);
 app.use(cors({ origin: '*', credentials: true }));
 app.use(helmet());
-app.use(express.json());
-app.use(express.raw())
+app.use(
+  express.json({
+    verify: (req, _res, buf) => {
+      req.rawBody = buf;
+    },
+  }),
+);
 
 app.use(express.urlencoded({ extended: true }))
 if (process.env.NODE_ENV !== 'production') app.use(morgan('dev'));
