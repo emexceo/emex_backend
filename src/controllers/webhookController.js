@@ -61,7 +61,7 @@ async function handleChargeSuccess(data) {
         amount: data.amount / 100, // Paystack sends kobo
         currency: data.currency || 'NGN',
         method: 'paystack', // add 'paystack' to your Transaction method enum
-        status: 'completed',
+        status: 'success',
         reference,
         confirmedAt: new Date(),
         metadata: {
@@ -83,7 +83,7 @@ async function handleChargeSuccess(data) {
   }
 
   // Idempotent: already resolved, nothing to do.
-  if (transaction.status === 'completed' || transaction.status === 'failed') return;
+  if (transaction.status === 'success' || transaction.status === 'failed') return;
 
   // Compare in kobo to avoid float issues.
   const amountMatches =
@@ -96,7 +96,7 @@ async function handleChargeSuccess(data) {
     );
   }
 
-  transaction.status = amountMatches ? 'completed' : 'failed';
+  transaction.status = amountMatches ? 'success' : 'failed';
   if (amountMatches) transaction.confirmedAt = new Date();
   transaction.metadata = {
     ...transaction.metadata,
@@ -116,7 +116,7 @@ async function handleChargeSuccess(data) {
 // @access Public (signature-verified, not session-authenticated)
 const handlePaystackWebhook = async (req, res) => {
   const rawBody = getRawBody(req);
-  console.log(rawBody)
+ 
   if (!rawBody) {
     // Setup problem, not a bad request: every webhook would fail the same way.
     console.error(
