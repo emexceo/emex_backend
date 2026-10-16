@@ -96,7 +96,7 @@ async function handleChargeSuccess(data) {
     );
   }
 
-  transaction.status = amountMatches ? 'success' : 'failed';
+  transaction.status = amountMatches ? 's' : 'failed';
   if (amountMatches) transaction.confirmedAt = new Date();
   transaction.metadata = {
     ...transaction.metadata,

@@ -142,17 +142,43 @@ const getOrderQuote = asyncHandler(async (req, res) => {
   });
 });
 
-// Keep your existing imports (asyncHandler, Vendor, Order, Transaction,
-// priceItems, priceDistance, calculateDeliveryFee, calculateServiceFee,
-// generatePickupCode, emitOrderUpdate, verifyTransaction).
-
 const PAYMENT_METHODS = ["paystack", "cash_on_delivery"];
+
+// The client sends deliveryAddress = { address, instructions, coords: { lat, lng, displayName } }.
+// The Order model stores { address, instructions, location: { type: "Point", coordinates: [lng, lat] } }.
+// Passing the client's object straight through would drop `coords` (it isn't
+// in the schema) and leave the location at its [0, 0] default, which also
+// makes the delivery-area check treat every order as having no location.
+//
+// The stored `address` is the geocoder's full display name, e.g.
+// "Abak Road, Uyo, Akwa Ibom State, 520103, Nigeria". If the client didn't
+// send one, it falls back to the address the customer typed.
+function buildDeliveryAddress({ address, instructions, coords } = {}) {
+  const displayName =
+    typeof coords?.displayName === "string" ? coords.displayName.trim() : "";
+  const lat = Number(coords?.lat);
+  const lng = Number(coords?.lng);
+  const hasPoint =
+    coords?.lat != null &&
+    coords?.lng != null &&
+    Number.isFinite(lat) &&
+    Number.isFinite(lng);
+
+  return {
+    address: displayName || address,
+    instructions,
+    // GeoJSON order is [lng, lat]. Left out when there are no coordinates, so
+    // the schema default applies.
+    ...(hasPoint && { location: { type: "Point", coordinates: [lng, lat] } }),
+  };
+}
 
 // @desc   Place a new order
 // @route  POST /api/orders
 // @access Private (customer)
 const placeOrder = asyncHandler(async (req, res) => {
-  const { vendorId, items, orderType, deliveryAddress, payment } = req.body;
+  const { vendorId, items, orderType, deliveryAddress, payment, pricing } =
+    req.body;
 
   // --- Basic validation (cheap checks first, before any DB/network work) ---
   if (!["delivery", "pickup"].includes(orderType)) {
@@ -169,7 +195,6 @@ const placeOrder = asyncHandler(async (req, res) => {
     res.status(400);
     throw new Error("A delivery address is required for delivery orders");
   }
-  const coords = isPickup ? undefined : deliveryAddress.coords;
 
   const method = payment?.provider || "cash_on_delivery";
   if (!PAYMENT_METHODS.includes(method)) {
@@ -196,20 +221,10 @@ const placeOrder = asyncHandler(async (req, res) => {
     res.status(err.statusCode || 400);
     throw err;
   }
-  const itemCount = orderItems.reduce((sum, i) => sum + i.quantity, 0);
 
-  let distanceKm;
-  try {
-    distanceKm = await priceDistance({ orderType, vendor, coords });
-  } catch (err) {
-    res.status(err.statusCode || 400);
-    throw err;
-  }
-
-  const deliveryFee = calculateDeliveryFee({ orderType, distanceKm });
-  const serviceFee = calculateServiceFee({ itemsTotal, itemCount });
-  const discount = 0;
-  const total = itemsTotal + deliveryFee + serviceFee - discount;
+  const total = pricing.total;
+  const deliveryFee = pricing.deliveryFee;
+  const serviceFee = pricing.serviceFee;
 
   const pickUpCode = isPickup ? generatePickupCode(7) : undefined;
 
@@ -221,7 +236,9 @@ const placeOrder = asyncHandler(async (req, res) => {
     const reference = payment?.reference;
     if (!reference || typeof reference !== "string") {
       res.status(400);
-      throw new Error("A payment reference is required for this payment method");
+      throw new Error(
+        "A payment reference is required for this payment method",
+      );
     }
 
     // A reference should only ever back one order. (The unique index on
@@ -260,7 +277,6 @@ const placeOrder = asyncHandler(async (req, res) => {
       verified.currency !== "NGN" ||
       verified.amountKobo !== Math.round(total * 100)
     ) {
-      console.log(verified.amountKobo, total)
       console.error(
         `Paystack amount mismatch for ${reference}: paid ${verified.amountKobo} kobo, expected ${Math.round(total * 100)}`,
       );
@@ -302,10 +318,14 @@ const placeOrder = asyncHandler(async (req, res) => {
     order = await Order.create({
       customer: req.user._id,
       vendor: vendor._id,
+      vendorName: vendor.businessName,
+      image: vendor.profileImage,
       orderType,
       items: orderItems,
-      deliveryAddress: isPickup ? undefined : deliveryAddress,
-      pricing: { itemsTotal, deliveryFee, serviceFee, discount, total },
+      deliveryAddress: isPickup
+        ? undefined
+        : buildDeliveryAddress(deliveryAddress),
+      pricing: { itemsTotal, deliveryFee, serviceFee, discount: 0, total },
       payment: paymentDoc,
       status: "pending",
       statusHistory: [{ status: "pending", changedAt: new Date() }],
@@ -329,6 +349,7 @@ const placeOrder = asyncHandler(async (req, res) => {
       transaction.user = req.user._id;
       transaction.order = order._id;
       transaction.vendor = vendor._id;
+      transaction.vendorName = vendor.businessName;
       await transaction.save();
     } catch (err) {
       console.error(
@@ -345,7 +366,6 @@ const placeOrder = asyncHandler(async (req, res) => {
 
   return res.status(201).json({ success: true, data: order });
 });
-
 // @desc   Get logged-in customer's orders
 // @route  GET /api/orders/my
 // @access Private (customer)

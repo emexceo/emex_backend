@@ -4,7 +4,7 @@ const { Server } = require("socket.io");
 const chalk = require("chalk");
 const app = require("./src/app");
 const connectDB = require("./src/config/db");
-const initSockets = require("./src/sockets");
+const { initSockets } = require("./src/sockets");
 
 const PORT = process.env.PORT || 5000;
 

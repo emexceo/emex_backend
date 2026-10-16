@@ -1,12 +1,13 @@
 const orderRepo = require("./orderRepo");
-const transactionRepo = require("./transactionRepo");
 const vendorCustomerRepo = require("../models/VendorCustomer");
-const { computeWalletSummary } = require("./wallet");
 const { buildStatField } = require("./trend");
 const { roundMoney } = require("../utils/money");
 const { getPeriodRange } = require("./period");
 const cache = require("./cache");
 const { computePerformanceSeries } = require("./performance");
+const { getWalletView } = require("./walletService");
+const Vendor = require("../models/Vendor");
+const visitRepo = require("./Visitrepo");
 
 // Feature flag: flip to true for a vendor once its historical backfill into
 // VendorCustomer has completed (see migrations/backfillVendorCustomer.js).
@@ -27,10 +28,16 @@ async function getNewCustomerCount(vendorId, start, end) {
  * Orchestrates all analytics reads for a vendor and shapes them into the
  * existing API contract. Pure orchestration + shaping — no Express objects
  * in here, so this is directly unit-testable.
+ *
+ * The wallet is always read fresh and never cached: a withdrawal has to show
+ * up in the balance immediately. Only the heavier order statistics are
+ * cached (45s).
  */
 async function getVendorAnalytics(vendorId, timeframeInput) {
   const cached = cache.get(vendorId, timeframeInput);
-  if (cached) return cached;
+  if (cached) {
+    return { data: { ...cached.data, wallet: await getWalletView(vendorId) } };
+  }
 
   const { start, end, prevStart, prevEnd, bucketUnit, bucketCount } = getPeriodRange(timeframeInput);
 
@@ -38,11 +45,13 @@ async function getVendorAnalytics(vendorId, timeframeInput) {
     current,
     previous,
     performanceData,
-    walletTx,
-    walletGroups,
+    wallet,
     recentOrdersRaw,
     newCustomers,
     avgPrepMinutes,
+    vendorDoc,
+    visits,
+    previousVisits,
   ] = await Promise.all([
     orderRepo.computePeriodStats(vendorId, start, end),
     orderRepo.computePeriodStats(vendorId, prevStart, prevEnd),
@@ -54,84 +63,93 @@ async function getVendorAnalytics(vendorId, timeframeInput) {
       bucketCount,
       computePerformanceBuckets: orderRepo.computePerformanceBuckets,
     }),
-    transactionRepo.findRecentTransactions(vendorId, 5),
-    transactionRepo.getWalletBreakdown(vendorId),
+    getWalletView(vendorId),
     orderRepo.findRecentOrders(vendorId, 4),
     getNewCustomerCount(vendorId, start, end),
     orderRepo.computeAveragePrepMinutes(vendorId, start, end),
+    Vendor.findById(vendorId).select("rating").lean(),
+    visitRepo.computeVisitStats(vendorId, start, end),
+    visitRepo.computeVisitStats(vendorId, prevStart, prevEnd),
   ]);
 
-  const wallet = computeWalletSummary(walletGroups);
   const avgOrderValue = current.orders > 0 ? roundMoney(current.revenue / current.orders) : 0;
 
-  const response = {
-    data: {
-      stats: {
-        revenue: buildStatField({
-          label: "Total revenue",
-          value: roundMoney(current.revenue),
-          previous: previous.revenue,
-          unit: "NGN",
-          changeType: "percentage",
-        }),
-        orders: buildStatField({
-          label: "Total orders",
-          value: current.orders,
-          previous: previous.orders,
-          changeType: "percentage",
-        }),
-        customers: buildStatField({
-          label: "Active customers",
-          value: current.customers,
-          previous: previous.customers,
-          changeType: "percentage",
-        }),
-        rating: buildStatField({
-          label: "Average rating",
-          // Fall back to previous period's rating so the UI doesn't flash
-          // "0 stars" for a vendor with zero ratings *this* period.
-          value: current.rating != null ? Math.round(current.rating * 10) / 10 : previous.rating || 0,
-          previous: previous.rating ?? 0,
-          unit: "stars",
-          changeType: "absolute",
-        }),
-      },
+  // Orders don't carry their own rating, so the period rating is usually
+  // null. Fall back to the vendor's overall rating (the one customers see on
+  // the store card). When falling back, the previous value is set equal to
+  // it so the card shows "no change" instead of a made-up jump from 0.
+  const round1 = (n) => Math.round(n * 10) / 10;
+  const vendorRating = vendorDoc?.rating != null ? round1(vendorDoc.rating) : null;
+  const ratingValue =
+    current.rating != null ? round1(current.rating) : vendorRating ?? 0;
+  const ratingPrevious = previous.rating != null ? round1(previous.rating) : ratingValue;
 
-      wallet: {
-        balance: wallet.balance,
-        pending: wallet.pending,
-        available: wallet.available,
-        transactions: walletTx.map((t) => ({
-          id: t._id,
-          type: t.type,
-          amount: t.amount,
-          description: t.description,
-          date: t.createdAt,
-        })),
-      },
+  // Share of visitors who went on to complete an order. Approximate: orders
+  // and visitors are counted separately, so it's capped at 100%.
+  const conversionRate =
+    visits.visitors > 0
+      ? Math.min(100, round1((current.orders / visits.visitors) * 100))
+      : null;
 
-      performanceData,
+  const data = {
+    stats: {
+      visitors: buildStatField({
+        label: "Store visitors",
+        value: visits.visitors,
+        previous: previousVisits.visitors,
+        changeType: "percentage",
+      }),
+      revenue: buildStatField({
+        label: "Total revenue",
+        value: roundMoney(current.revenue),
+        previous: previous.revenue,
+        unit: "NGN",
+        changeType: "percentage",
+      }),
+      orders: buildStatField({
+        label: "Total orders",
+        value: current.orders,
+        previous: previous.orders,
+        changeType: "percentage",
+      }),
+      customers: buildStatField({
+        label: "Active customers",
+        value: current.customers,
+        previous: previous.customers,
+        changeType: "percentage",
+      }),
+      rating: buildStatField({
+        label: "Average rating",
+        value: ratingValue,
+        previous: ratingPrevious,
+        unit: "stars",
+        changeType: "absolute",
+      }),
+    },
 
-      recentOrders: recentOrdersRaw.map((o) => ({
-        id: `#${String(o._id).slice(-4)}`,
-        customer: o.customer?.name || "Customer",
-        items: o.items?.length || 0,
-        total: o.pricing?.itemsTotal ?? 0,
-        status: o.status,
-        time: o.createdAt,
-      })),
+    performanceData,
 
-      quickStats: {
-        avgOrderValue,
-        newCustomers,
-        rating: current.rating != null ? Math.round(current.rating * 10) / 10 : 0,
-        avgPrepTimeMinutes: avgPrepMinutes,
-      },
+    recentOrders: recentOrdersRaw.map((o) => ({
+      id: `#${String(o._id).slice(-4)}`,
+      customer: o.customer?.name || "Customer",
+      items: o.items?.length || 0,
+      total: o.pricing?.itemsTotal ?? 0,
+      status: o.status,
+      time: o.createdAt,
+    })),
+
+    quickStats: {
+      avgOrderValue,
+      newCustomers,
+      rating: ratingValue,
+      avgPrepTimeMinutes: avgPrepMinutes,
+      pageViews: visits.views,
+      conversionRate,
     },
   };
 
-  cache.set(vendorId, timeframeInput, response, 45_000);
-  return response;
+  cache.set(vendorId, timeframeInput, { data }, 45_000);
+  return { data: { ...data, wallet } };
 }
 
 module.exports = { getVendorAnalytics };

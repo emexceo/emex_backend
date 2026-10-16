@@ -2,6 +2,7 @@ const jwt = require("jsonwebtoken");
 const Rider = require("../models/Rider");
 const Order = require("../models/Order");
 const { assignRiderToOrder } = require("../services/assignRider");
+const { setIO, getIO } = require("./io");
 
 /**
  * Real-time layer.
@@ -23,24 +24,48 @@ const { assignRiderToOrder } = require("../services/assignRider");
  *      maxConcurrentOrders)
  */
 
-// Set once initSockets(io) runs (from your server entrypoint). Other
-// modules that need to emit outside of a socket event handler (e.g.
-// assignRider.service.js sending 'order:assigned') retrieve it via getIO()
-// instead of importing `io` directly, since it doesn't exist until the
-// server actually starts listening.
-let ioInstance = null;
+// Which status each role may move an order to, keyed by the order's CURRENT
+// status. Delivery orders hand off to a rider; pickup orders (delivery:false)
+// skip the rider entirely and are handed straight to the customer.
+const DELIVERY_VENDOR_TRANSITIONS = {
+  pending: ["confirmed"],
+  confirmed: ["preparing"],
+  preparing: ["ready_for_pickup"],
+  ready_for_pickup: ["rider_assigned"],
+};
 
-function getIO() {
-  if (!ioInstance) {
-    throw new Error(
-      "getIO() called before initSockets(io) ran — check your server startup order.",
-    );
-  }
-  return ioInstance;
+const PICKUP_VENDOR_TRANSITIONS = {
+  pending: ["confirmed"],
+  confirmed: ["preparing"],
+  preparing: ["ready_for_pickup"],
+  ready_for_pickup: ["picked_up"],
+};
+
+const RIDER_TRANSITIONS = {
+  rider_assigned: ["picked_up"],
+  picked_up: ["on_the_way"],
+  on_the_way: ["delivered"],
+};
+
+// The client waits on this ack, so every path must answer it. Callback is
+// optional on the wire, so guard against clients that don't send one.
+function respond(callback, payload) {
+  if (typeof callback === "function") callback(payload);
 }
 
+function fail(callback, message) {
+  respond(callback, { success: false, message });
+}
+
+// The io instance is stored in ./io.js (set below by initSockets), not here.
+// Modules that need to emit outside a socket event handler (e.g.
+// services/assignRider.js sending 'order:assigned') must require getIO from
+// "../sockets/io" rather than from this file: this file requires assignRider,
+// so requiring it back from assignRider is a circular import that leaves
+// getIO undefined.
+
 const initSockets = (io) => {
-  ioInstance = io;
+  setIO(io);
 
   // Authenticate every socket connection using the same JWT as REST
   io.use((socket, next) => {
@@ -85,58 +110,88 @@ const initSockets = (io) => {
       socket.leave(`order:${orderId}`);
     });
 
-    socket.on("order:update-status", async ({ orderId, status }, callback) => {
+    socket.on("order:update-status", async (payload, callback) => {
       try {
-        if (status !== "rider_assigned") {
-          const order = await Order.findByIdAndUpdate(
-            orderId,
-            {
-              status,
-              updatedAt: new Date(),
-            },
-            {
-              new: true,
-            },
-          );
+        const { orderId, status } = payload || {};
 
-          if (!order) {
-            return socket.emit("error", {
-              message: "Order not found",
-            });
-          }
-
-          // Notify everyone viewing this order
-          io.to(`order:${orderId}`).emit("order:update", order);
-
-          // Notify the vendor dashboard
-          io.to(`vendor:${order.vendor}`).emit("order:update", order);
-
-          // Respond to the requesting client
-          callback({
-            success: true,
-            order,
-          });
+        if (!orderId || !Order.ORDER_STATUSES.includes(status)) {
+          return fail(callback, "Invalid order or status.");
         }
 
-        // The moment an order enters 'assign_riders' (e.g. vendor marks it
-        // ready), kick off rider assignment immediately instead of waiting
-        // on a poll. Not awaited — it does its own DB writes and emits
-        // ('order:assigned' to the claimed rider) on its own time and
-        // shouldn't hold up the callback below.
+        const order = await Order.findById(orderId);
+        if (!order) return fail(callback, "Order not found");
+
+        // --- Who is asking, and what may they do to THIS order? ---
+        let allowedNext = [];
+
+        if (role === "vendor") {
+          const Vendor = require("../models/Vendor");
+          const vendor = await Vendor.findOne({ owner: userId }).select("_id");
+          if (!vendor || String(vendor._id) !== String(order.vendor)) {
+            return fail(callback, "You can't update this order.");
+          }
+          // Orders without a `delivery` flag (older ones) count as delivery.
+          const transitions =
+            order.delivery === false
+              ? PICKUP_VENDOR_TRANSITIONS
+              : DELIVERY_VENDOR_TRANSITIONS;
+          allowedNext = transitions[order.status] || [];
+        } else if (role === "rider") {
+          const rider = await Rider.findOne({ user: userId }).select("_id");
+          if (!rider || String(order.rider) !== String(rider._id)) {
+            return fail(callback, "You can't update this order.");
+          }
+          allowedNext = RIDER_TRANSITIONS[order.status] || [];
+        } else {
+          return fail(callback, "You can't update this order.");
+        }
+
+        if (!allowedNext.includes(status)) {
+          return fail(
+            callback,
+            `An order that is "${order.status.replaceAll("_", " ")}" can't move to "${status.replaceAll("_", " ")}".`,
+          );
+        }
+
+        // The vendor marking a delivery order ready for a rider kicks off rider
+        // assignment immediately instead of waiting on a poll. Not awaited:
+        // it does its own DB writes and emits ('order:assigned' to the
+        // claimed rider) on its own time, and answers the client through the
+        // callback it's given.
         if (status === "rider_assigned") {
-          assignRiderToOrder(orderId, callback).catch((err) => {
+          assignRiderToOrder(orderId, (result) =>
+            respond(callback, result),
+          ).catch((err) => {
             console.error(
               `[socket] assignRiderToOrder failed for order ${orderId}:`,
               err,
             );
+            fail(callback, "Could not assign a rider. Please try again.");
           });
+          return;
         }
+
+        // pushStatus keeps statusHistory in sync, which the customer's live
+        // tracking timeline is built from.
+        order.pushStatus(status);
+        await order.save();
+
+        // Notify everyone viewing this order
+        io.to(`order:${orderId}`).emit("order:update", order);
+
+        // The vendor dashboard shows the customer's name, so it needs the
+        // populated order. An unpopulated one would blank the name out.
+        const populated = await Order.findById(orderId).populate(
+          "customer",
+          "name",
+        );
+        io.to(`vendor:${order.vendor}`).emit("order:update", populated);
+
+        // Respond to the requesting client
+        respond(callback, { success: true, order: populated });
       } catch (err) {
         console.error(err);
-
-        socket.emit("error", {
-          message: "Unable to update order.",
-        });
+        fail(callback, "Unable to update order.");
       }
     });
 
@@ -147,28 +202,45 @@ const initSockets = (io) => {
     // `currentOrders` (plural array), which is what the Rider schema
     // actually has; a rider can hold more than one active order up to
     // maxConcurrentOrders.
-    socket.on("rider:location:update", async ({ lng, lat }) => {
-      if (
-        role !== "rider" ||
-        typeof lng !== "number" ||
-        typeof lat !== "number"
-      )
-        return;
+    socket.on("rider:location:update", async (payload) => {
+      try {
+        const { lng, lat } = payload || {};
+        console.log(`[socket] rider:location:update from user ${userId} (role "${role}")`, lat, lng);
 
-      const rider = await Rider.findOneAndUpdate(
-        { user: userId },
-        { currentLocation: { type: "Point", coordinates: [lng, lat] } },
-        { new: true },
-      );
-      if (!rider || !rider.currentOrders?.length) return;
+        // These used to return silently, which made "it isn't reaching the
+        // server" impossible to tell apart from "it arrived and was ignored".
+        if (role !== "rider") {
+          console.warn(
+            `[socket] location ignored: the token's role is "${role}", expected "rider"`,
+          );
+          return;
+        }
+        if (typeof lng !== "number" || typeof lat !== "number") {
+          console.warn("[socket] location ignored: lat/lng must be numbers", payload);
+          return;
+        }
 
-      const updatedAt = new Date();
-      for (const orderId of rider.currentOrders) {
-        io.to(`order:${orderId}`).emit("rider:location", {
-          orderId,
-          coordinates: [lng, lat],
-          updatedAt,
-        });
+        const rider = await Rider.findOneAndUpdate(
+          { user: userId },
+          { currentLocation: { type: "Point", coordinates: [lng, lat] } },
+          { new: true },
+        );
+        if (!rider) {
+          console.warn(`[socket] location ignored: no Rider document for user ${userId}`);
+          return;
+        }
+        if (!rider.currentOrders?.length) return; // saved; no active order to broadcast to
+
+        const updatedAt = new Date();
+        for (const orderId of rider.currentOrders) {
+          io.to(`order:${orderId}`).emit("rider:location", {
+            orderId,
+            coordinates: [lng, lat],
+            updatedAt,
+          });
+        }
+      } catch (err) {
+        console.error("[socket] rider:location:update failed:", err);
       }
     });
 
@@ -178,5 +250,4 @@ const initSockets = (io) => {
   });
 };
 
-module.exports = initSockets;
-module.exports.getIO = getIO;
+module.exports = {initSockets, getIO};

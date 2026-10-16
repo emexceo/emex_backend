@@ -8,6 +8,7 @@ const orderItemSchema = new mongoose.Schema(
       required: true,
     },
     name: String, // snapshot at time of order
+    image: String, // snapshot of the item's image at time of order
     unitPrice: Number, // snapshot (base price + selected option modifiers)
     quantity: { type: Number, required: true, min: 1 },
     selectedOptions: [
@@ -56,6 +57,10 @@ const orderSchema = new mongoose.Schema(
       ref: "Vendor",
       required: true,
     },
+    // Snapshots, so order lists and receipts still read correctly if the
+    // vendor later renames itself or changes its photos.
+    vendorName: { type: String, trim: true },
+    image: String, // cover image for the order (first item's image, else the vendor's)
     rider: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "Rider",
@@ -65,10 +70,7 @@ const orderSchema = new mongoose.Schema(
     items: [orderItemSchema],
 
     deliveryAddress: {
-      street: String,
-      city: String,
-      state: String,
-      country: String,
+      address: String,
       location: {
         type: { type: String, enum: ["Point"], default: "Point" },
         coordinates: { type: [Number], default: [0, 0] },

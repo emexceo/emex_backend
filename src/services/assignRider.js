@@ -6,7 +6,25 @@
 
 const Order = require("../models/Order");
 const Rider = require("../models/Rider");
-const { getIO } = require("../sockets/index");
+const { getIO } = require("../sockets/io");
+const { findDeliveryCity } = require("../config/deliveryCities");
+
+const MANUAL_ASSIGNMENT_MESSAGE = "Okay, we'll manually take care of this.";
+
+// Where the order is going, as { lat, lng }, or null if the order has no
+// usable location. The Order model stores it as
+// deliveryAddress.location.coordinates = [lng, lat]; the schema default of
+// [0, 0] means no location was captured, so it counts as missing.
+function getDropoffCoords(order) {
+  const point = order.deliveryAddress?.location?.coordinates;
+  if (Array.isArray(point) && point.length === 2) {
+    const [lng, lat] = point.map(Number);
+    if (Number.isFinite(lat) && Number.isFinite(lng) && !(lat === 0 && lng === 0)) {
+      return { lat, lng };
+    }
+  }
+  return null;
+}
 
 const BASE_SEARCH_RADIUS_METERS = 5000;
 const MAX_RADIUS_WIDENINGS = 3; // since there's no later cron tick to retry on, widen a few times in this same call before giving up
@@ -201,6 +219,54 @@ async function assignRiderToOrder(orderId, callback) {
     respond({ success: true, order });
     return;
   }
+
+  // Only deliver to cities we cover (the city itself or within the radius set
+  // in config/deliveryCities.js). Anywhere else, don't search for a rider:
+  // mark the order rider_assigned with no rider so it moves on, and let the
+  // team arrange delivery by hand. These show up in the admin dashboard as
+  // orders needing a rider.
+  const dropoff = getDropoffCoords(order);
+  const area = dropoff ? findDeliveryCity(dropoff.lat, dropoff.lng) : null;
+  if (!area) {
+    const reason = dropoff
+      ? "outside our delivery area"
+      : "no delivery coordinates on the order";
+    console.warn(
+      `[assignRiderToOrder] order ${orderId} is ${reason} — leaving it for manual assignment`,
+    );
+
+    const manualOrder = await Order.findOneAndUpdate(
+      { _id: order._id, status: order.status }, // same guard as below: only if nothing changed it since we read it
+      {
+        $set: {
+          status: "rider_assigned",
+          rider: null,
+          "statusTimestamps.rider_assigned": new Date(),
+        },
+        $push: {
+          statusHistory: {
+            status: "rider_assigned",
+            note: `Manual rider assignment needed: ${reason}`,
+            changedAt: new Date(),
+          },
+        },
+      },
+      { new: true },
+    );
+
+    if (!manualOrder) {
+      respond({ success: false, message: "Order was already updated elsewhere." });
+      return;
+    }
+    respond({
+      success: true,
+      manual: true,
+      message: MANUAL_ASSIGNMENT_MESSAGE,
+      order: manualOrder,
+    });
+    return;
+  }
+
   if (!order.vendor?.location?.coordinates) {
     console.error(
       `[assignRiderToOrder] order ${orderId}'s vendor has no location — can't search for a rider`,

@@ -11,6 +11,7 @@ const orderRoutes = require('./routes/orderRoutes');
 const riderRoutes = require('./routes/riderRoutes');
 const transactionRoutes = require("./routes/transactionRoutes")
 const korapayRoutes = require("./routes/webhookRoutes")
+const adminRoute = require("./routes/adminRoute")
 
 const app = express();
 
@@ -37,6 +38,7 @@ app.use('/api/orders', orderRoutes);
 app.use('/api/riders', riderRoutes);
 app.use("/api/transactions", transactionRoutes)
 app.use("/api/paystack", korapayRoutes)
+app.use("/api/admin", adminRoute)
 
 app.use(notFound);
 app.use(errorHandler);

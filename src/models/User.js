@@ -32,7 +32,7 @@ const userSchema = new mongoose.Schema(
     password: { type: String, required: true, minlength: 6, select: false },
     role: {
       type: String,
-      enum: ["customer", "vendor", "rider", "admin"],
+      enum: ["customer", "vendor", "rider", "superadmin", "finance", "logistics", "manager"],
       default: "customer",
     },
     addresses: [addressSchema],

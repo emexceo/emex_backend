@@ -18,6 +18,8 @@ const transactionSchema = new mongoose.Schema(
       index: true,
     },
 
+    vendorName: { type: String, trim: true },
+
     type: {
       type: String,
       enum: ["order_payment", "vendor_payout", "rider_payout", "refund"],
