@@ -8,11 +8,12 @@ const {
   resendVerification,
 } = require('../controllers/authController');
 const { protect } = require('../middleware/auth');
+const limits = require('../middleware/rateLimit');
 
-router.post('/register', registerUser);
-router.post('/login', loginUser);
+router.post('/register', limits.register, registerUser);
+router.post('/login', limits.login, loginUser);
 router.get('/verify-email/:token', verifyEmail);
-router.post('/resend-verification', resendVerification);
+router.post('/resend-verification', limits.resend, resendVerification);
 router.get('/me', protect, getMe);
 
 module.exports = router;

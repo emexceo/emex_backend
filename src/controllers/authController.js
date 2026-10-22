@@ -11,6 +11,9 @@ const {
   riderVerificationEmail,
 } = require("../utils/emailTemplates");
 const { renderStatusPage, CLIENT_URL } = require("../utils/statusPage");
+const { generateReferralCode, normalizeCode } = require("../utils/codes");
+const { awardReferralBonus } = require("../services/points");
+const cfg = require("../config/business");
 
 // Merge into your auth controller. New requires go at the top of the file:
 const jwt = require("jsonwebtoken");
@@ -57,6 +60,7 @@ const registerUser = asyncHandler(async (req, res) => {
     businessType,
     vehicleType,
     setupKey,
+    referralCode,
   } = req.body;
 
   const resolvedRole =
@@ -89,10 +93,40 @@ const registerUser = asyncHandler(async (req, res) => {
     createdBy = superadmin.user;
   }
 
-  const userExists = await User.findOne({ email });
+  // --- Input checks ---
+  const cleanEmail = String(email || "").trim().toLowerCase();
+  if (!String(name || "").trim() || !String(phone || "").trim()) {
+    res.status(400);
+    throw new Error("Name, email, phone and password are required");
+  }
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+    res.status(400);
+    throw new Error("Enter a valid email address");
+  }
+  if (typeof password !== "string" || password.length < 8 || password.length > 128) {
+    res.status(400);
+    throw new Error("Password must be between 8 and 128 characters");
+  }
+
+  const userExists = await User.findOne({ email: cleanEmail });
   if (userExists) {
     res.status(400);
     throw new Error("An account with this email already exists");
+  }
+
+  // --- Referral code (customers only) ---
+  let referrer = null;
+  const suppliedCode = normalizeCode(referralCode);
+  if (suppliedCode && resolvedRole === "customer") {
+    referrer = await User.findOne({ referralCode: suppliedCode, isActive: true }).select("_id phone");
+    if (!referrer) {
+      res.status(400);
+      throw new Error("That referral code isn't valid. Check it and try again, or leave it blank.");
+    }
+    if (String(referrer.phone || "").trim() === String(phone).trim()) {
+      res.status(400);
+      throw new Error("A referral code can't be used by the person who owns it.");
+    }
   }
 
   if (resolvedRole === "vendor" && (!businessName || !businessType)) {
@@ -102,13 +136,37 @@ const registerUser = asyncHandler(async (req, res) => {
     );
   }
 
-  const user = await User.create({
-    name,
-    email,
-    phone,
-    password,
-    role: resolvedRole,
-  });
+  let user;
+  try {
+    user = await User.create({
+      name: String(name).trim(),
+      email: cleanEmail,
+      phone: String(phone).trim(),
+      password,
+      role: resolvedRole,
+      referredBy: referrer?._id || null,
+      // Everyone who can refer gets a code of their own (customers only).
+      ...(resolvedRole === "customer" && { referralCode: generateReferralCode() }),
+    });
+  } catch (err) {
+    if (err.code === 11000 && err.keyPattern?.referralCode) {
+      // A one-in-a-billion code collision: try once more with a fresh code.
+      user = await User.create({
+        name: String(name).trim(),
+        email: cleanEmail,
+        phone: String(phone).trim(),
+        password,
+        role: resolvedRole,
+        referredBy: referrer?._id || null,
+        referralCode: generateReferralCode(),
+      });
+    } else if (err.code === 11000) {
+      res.status(400);
+      throw new Error("An account with this email already exists");
+    } else {
+      throw err;
+    }
+  }
 
   if (user.role === "vendor") {
     await Vendor.create({ owner: user._id, businessName, type: businessType });
@@ -142,7 +200,6 @@ const registerUser = asyncHandler(async (req, res) => {
   await user.save({ validateBeforeSave: false });
 
   const verifyUrl = `${process.env.BACKEND_URL}/api/auth/verify-email/${rawToken}`;
-  console.log(verifyUrl)
 
   let subject;
   let html;
@@ -219,11 +276,22 @@ const verifyEmail = async (req, res) => {
     user.verificationTokenExpire = undefined;
     await user.save({ validateBeforeSave: false });
 
+    // The person who referred this customer is rewarded once the email is
+    // confirmed (so typo'd or throwaway addresses don't earn anyone points).
+    // Skipped when the bonus is configured to wait for the first order.
+    if (user.referredBy && !cfg.REFERRAL_REQUIRES_FIRST_ORDER) {
+      try {
+        await awardReferralBonus(user._id);
+      } catch (err) {
+        console.error("[referral] could not pay bonus:", err.message);
+      }
+    }
+
     return res.status(200).send(
       renderStatusPage({
         success: true,
         title: "Email verified 🎉",
-        message: `Welcome, ${user.name.split(" ")[0]}! Your account is now active. You can log in and start exploring Emexstores.`,
+        message: `Welcome, ${String(user.name.split(" ")[0]).replace(/[<>&"']/g, "")}! Your account is now active. You can log in and start exploring Emexstores.`,
         ctaUrl: `${CLIENT_URL}/login`,
         ctaLabel: "Go to login",
       }),
@@ -246,45 +314,39 @@ const verifyEmail = async (req, res) => {
 // @route  POST /api/auth/resend-verification
 // @access Public
 const resendVerification = asyncHandler(async (req, res) => {
-  const { email } = req.body;
+  const email = String(req.body.email || "").trim().toLowerCase();
+
+  // Same answer whether or not the account exists, so this can't be used to
+  // find out who has registered.
+  const generic = { success: true, message: "If that account exists and isn't verified yet, we've sent a new link." };
 
   const user = await User.findOne({ email });
-  if (!user) {
-    res.status(404);
-    throw new Error("No account found with this email");
-  }
-
-  if (user.isVerified) {
-    res.status(400);
-    throw new Error("This account is already verified");
-  }
+  if (!user || user.isVerified) return res.json(generic);
 
   const rawToken = user.generateVerificationToken();
   await user.save({ validateBeforeSave: false });
 
-  const verifyUrl = `${process.env.CLIENT_URL}/verify-email/${rawToken}`;
-
-  await sendEmail({
-    to: user.email,
-    subject: "Verify your email address",
-    html: `
-      <h2>Hi ${user.name},</h2>
-      <p>Click the link below to verify your email:</p>
-      <a href="${verifyUrl}" target="_blank">${verifyUrl}</a>
-      <p>This link expires in 24 hours.</p>
-    `,
-  });
-
-  res.json({ success: true, message: "Verification email sent" });
+  const verifyUrl = `${process.env.BACKEND_URL}/api/auth/verify-email/${rawToken}`;
+  try {
+    await sendEmail({
+      to: user.email,
+      subject: "Verify your email address",
+      html: verificationEmail({ name: user.name, verifyUrl }),
+    });
+  } catch (err) {
+    console.error("Verification email failed to send:", err.message);
+  }
+  return res.json(generic);
 });
 
 // @desc   Login with email & password
 // @route  POST /api/auth/login
 // @access Public
 const loginUser = asyncHandler(async (req, res) => {
-  const { email, password } = req.body;
+  const email = String(req.body.email || "").trim().toLowerCase();
+  const { password } = req.body;
 
-  const user = await User.findOne({ email }).select("+password");
+  const user = typeof password === "string" ? await User.findOne({ email }).select("+password") : null;
 
   if (!user || !(await user.matchPassword(password))) {
     res.status(401);

@@ -1,124 +1,150 @@
 const asyncHandler = require("express-async-handler");
+const mongoose = require("mongoose");
 const Rider = require("../models/Rider");
 const Order = require("../models/Order");
-const Transaction = require("../models/Transaction");
-const { getIO } = require("../sockets/index");
+const Waybill = require("../models/Waybill");
+const Payout = require("../models/Payout");
+const cfg = require("../config/business");
+const { advanceRiderOrder, RiderOrderError } = require("../services/riderOrders");
+const { advanceWaybill, WaybillError } = require("../services/waybillService");
+const { createPayout, verifyBankAccount, maskBank, PayoutError } = require("../services/payouts");
+const { generateRiderCode } = require("../utils/codes");
 
-// The rider-facing sub-flow a single order moves through once assigned.
-// Mirrors the frontend's FLOW array exactly — keep these in sync. This is
-// per-order now, not per-rider: each order in a rider's queue tracks its
-// own position in this flow independently.
-const RIDER_FLOW = ['rider_assigned', 'picked_up', 'on_the_way', 'delivered'];
+const ACTIVE_ORDER_STATUSES = ["rider_assigned", "picked_up", "on_the_way"];
+const ACTIVE_WAYBILL_STATUSES = ["created", "picked_up", "in_transit"];
 
-// Placeholder commission split — replace with your real formula and call
-// it wherever orders/quotes get created, not just here.
-function computeRiderPayout(deliveryFee) {
-  return Math.round(deliveryFee * 0.8 * 100) / 100;
-}
+const withStatus = (res, err, fallback = 400) => {
+  res.status(err.statusCode || fallback);
+  return err;
+};
 
-// @desc   Get logged-in rider's profile
-// @route  GET /api/riders/me
-// @access Private (rider)
-const getMyRiderProfile = asyncHandler(async (req, res) => {
+// Every route here acts on the logged-in rider's own profile.
+async function requireRider(req, res) {
   const rider = await Rider.findOne({ user: req.user._id });
   if (!rider) {
     res.status(404);
     throw new Error("Rider profile not found");
   }
-  res.json({ success: true, data: rider });
+  // Riders created before public pages existed get their code the first time they load.
+  if (!rider.publicCode) {
+    for (let i = 0; i < 5 && !rider.publicCode; i += 1) {
+      try {
+        rider.publicCode = generateRiderCode();
+        await rider.save();
+      } catch (err) {
+        rider.publicCode = undefined;
+        if (err.code !== 11000) throw err;
+      }
+    }
+  }
+  return rider;
+}
+
+const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
+
+// @desc   Get logged-in rider's profile
+// @route  GET /api/riders/me
+// @access Private (rider)
+const getMyRiderProfile = asyncHandler(async (req, res) => {
+  const rider = await requireRider(req, res);
+  res.json({
+    success: true,
+    data: { ...rider.toObject(), name: req.user.name, phone: req.user.phone },
+  });
 });
 
 // @desc   Go online/offline
 // @route  PATCH /api/riders/me/availability
 // @access Private (rider)
 const setAvailability = asyncHandler(async (req, res) => {
-  const rider = await Rider.findOne({ user: req.user._id });
-  if (!rider) {
-    res.status(404);
-    throw new Error("Rider profile not found");
-  }
-  rider.isAvailable = !!req.body.isAvailable;
+  const rider = await requireRider(req, res);
+  rider.isAvailable = req.body.isAvailable === true || req.body.isAvailable === "true";
   await rider.save();
-  res.json({ success: true, data: { isAvailable: rider.isAvailable } });
+  res.json({ success: true, data: { isAvailable: rider.isAvailable, isApproved: rider.isApproved } });
 });
 
-// @desc   Get the rider's dashboard: lifetime stats + wallet + capacity
+// @desc   Edit the rider's public page settings
+// @route  PATCH /api/riders/me/page
+// @access Private (rider)
+const updatePage = asyncHandler(async (req, res) => {
+  const rider = await requireRider(req, res);
+  const { acceptingWaybills, showPhone, bio } = req.body;
+  if (acceptingWaybills !== undefined) rider.acceptingWaybills = acceptingWaybills === true || acceptingWaybills === "true";
+  if (showPhone !== undefined) rider.showPhone = showPhone === true || showPhone === "true";
+  if (bio !== undefined) rider.bio = String(bio).trim().slice(0, 280);
+  await rider.save();
+  res.json({
+    success: true,
+    data: {
+      publicCode: rider.publicCode,
+      acceptingWaybills: rider.acceptingWaybills,
+      showPhone: rider.showPhone,
+      bio: rider.bio || "",
+    },
+  });
+});
+
+// @desc   The rider's dashboard: lifetime stats + wallet + capacity
 // @route  GET /api/riders/me/dashboard
 // @access Private (rider)
 const getRiderDashboard = asyncHandler(async (req, res) => {
-  const rider = await Rider.findOne({ user: req.user._id });
-  if (!rider) {
-    res.status(404);
-    throw new Error('Rider profile not found');
-  }
+  const rider = await requireRider(req, res);
 
-  const [avgTimeAgg, walletTotals] = await Promise.all([
+  // Money the rider will earn from jobs that are in progress.
+  const [pendingOrders, pendingWaybills, activeWaybills] = await Promise.all([
     Order.aggregate([
-      { $match: { rider: rider._id, status: 'delivered', 'statusTimestamps.rider_assigned': { $exists: true } } },
-      {
-        $group: {
-          _id: null,
-          avgMinutes: {
-            $avg: { $divide: [{ $subtract: ['$statusTimestamps.delivered', '$statusTimestamps.rider_assigned'] }, 60000] },
-          },
-        },
-      },
+      { $match: { rider: rider._id, status: { $in: ACTIVE_ORDER_STATUSES } } },
+      { $group: { _id: null, total: { $sum: "$riderPayout" } } },
     ]),
-    Transaction.aggregate([
-      { $match: { rider: rider._id } },
-      {
-        $group: {
-          _id: '$status',
-          net: { $sum: { $cond: [{ $eq: ['$type', 'credit'] }, '$amount', { $multiply: ['$amount', -1] }] } },
-        },
-      },
+    Waybill.aggregate([
+      { $match: { rider: rider._id, status: { $in: ACTIVE_WAYBILL_STATUSES } } },
+      { $group: { _id: null, total: { $sum: "$riderPayout" }, count: { $sum: 1 } } },
     ]),
+    Waybill.countDocuments({ rider: rider._id, status: { $in: ACTIVE_WAYBILL_STATUSES } }),
   ]);
-
-  const settled = walletTotals.find((g) => g._id === 'settled')?.net || 0;
-  const pending = walletTotals.find((g) => g._id === 'pending')?.net || 0;
 
   res.json({
     success: true,
     data: {
       stats: {
         totalDelivered: rider.numDeliveries,
-        totalRevenue: Math.round(settled * 100) / 100,
-        avgDeliveryTimeMinutes: avgTimeAgg[0] ? Math.round(avgTimeAgg[0].avgMinutes) : null,
-        rating: rider.rating,
+        totalRevenue: round2(rider.revenue),
+        avgDeliveryTimeMinutes: rider.avgDeliveryMinutes,
+        rating: rider.rating || 0,
       },
       wallet: {
-        balance: Math.round(settled * 100) / 100,
-        pending: Math.round(pending * 100) / 100,
+        balance: round2(rider.balance),
+        pending: round2((pendingOrders[0]?.total || 0) + (pendingWaybills[0]?.total || 0)),
+        minPayout: cfg.MIN_RIDER_PAYOUT_NGN,
       },
       capacity: {
         active: rider.currentOrders.length,
         max: rider.maxConcurrentOrders,
       },
+      waybills: { active: activeWaybills },
+      page: {
+        publicCode: rider.publicCode,
+        acceptingWaybills: rider.acceptingWaybills,
+        showPhone: rider.showPhone,
+        bio: rider.bio || "",
+      },
+      isApproved: rider.isApproved,
     },
   });
 });
 
-// @desc   Get every order currently assigned to this rider
+// @desc   Every order currently assigned to this rider
 // @route  GET /api/riders/me/orders/active
 // @access Private (rider)
 const getActiveOrders = asyncHandler(async (req, res) => {
-  const rider = await Rider.findOne({ user: req.user._id });
-  if (!rider) {
-    res.status(404);
-    throw new Error('Rider profile not found');
-  }
+  const rider = await requireRider(req, res);
 
-  // FIFO by assignment time — oldest-assigned order first, so the UI's
-  // default ordering nudges the rider toward finishing what's been
-  // waiting longest rather than whichever loaded last.
-  const orders = await Order.find({
-    rider: rider._id,
-    status: { $in: ['rider_assigned', 'picked_up', 'on_the_way'] },
-  })
-    .sort({ 'statusTimestamps.rider_assigned': 1 })
-    .populate('vendor', 'businessName location address')
-    .populate('customer', 'name phone')
+  // Oldest-assigned first, so the default ordering nudges the rider toward
+  // finishing what has waited longest.
+  const orders = await Order.find({ rider: rider._id, status: { $in: ACTIVE_ORDER_STATUSES } })
+    .sort({ "statusTimestamps.rider_assigned": 1 })
+    .populate("vendor", "businessName location address")
+    .populate("customer", "name phone")
     .lean();
 
   res.json({ success: true, data: orders });
@@ -128,107 +154,129 @@ const getActiveOrders = asyncHandler(async (req, res) => {
 // @route  PATCH /api/riders/me/orders/:id/status
 // @access Private (rider)
 const advanceOrderStatus = asyncHandler(async (req, res) => {
-  const rider = await Rider.findOne({ user: req.user._id });
-  if (!rider) {
+  const rider = await requireRider(req, res);
+  if (!mongoose.isValidObjectId(req.params.id)) {
     res.status(404);
-    throw new Error('Rider profile not found');
+    throw new Error("Order not found for this rider");
   }
-
-  const order = await Order.findOne({ _id: req.params.id, rider: rider._id });
-  if (!order) {
-    res.status(404);
-    throw new Error('Order not found for this rider');
+  try {
+    const order = await advanceRiderOrder(rider._id, req.params.id, req.body.status);
+    res.json({ success: true, data: order });
+  } catch (err) {
+    if (err instanceof RiderOrderError) throw withStatus(res, err);
+    throw err;
   }
-
-  const currentIndex = RIDER_FLOW.indexOf(order.status);
-  if (currentIndex === -1 || currentIndex === RIDER_FLOW.length - 1) {
-    res.status(400);
-    throw new Error(`Order is not in an advanceable state (currently "${order.status}").`);
-  }
-
-  const nextStatus = RIDER_FLOW[currentIndex + 1];
-  order.status = nextStatus;
-  if (!order.statusTimestamps) order.statusTimestamps = {}; // guard: undefined until the first status write ever touches it
-  order.statusTimestamps[nextStatus] = new Date();
-  order.markModified('statusTimestamps'); // Mongoose doesn't auto-detect nested mutations on Mixed/Object-typed fields — without this, the timestamp can silently fail to persist even though the crash above is fixed
-  await order.save();
-
-  if (nextStatus === 'delivered') {
-    // Free up exactly this order's slot AND bump the lifetime count in one
-    // atomic write — doing these as two separate operations (a $pull then
-    // a read-modify-write .save() of numDeliveries) leaves a window where
-    // a concurrent request against the same rider could race the
-    // increment. isAvailable is untouched: capacity (currentOrders vs
-    // maxConcurrentOrders), not the online/offline toggle, is what gates
-    // further assignment now.
-    await Rider.updateOne(
-      { _id: rider._id },
-      {
-        $pull: { currentOrders: order._id },
-        $inc: { numDeliveries: 1 },
-      },
-    );
-
-    if (order.riderPayout > 0) {
-      await Transaction.create({
-        rider: rider._id,
-        order: order._id,
-        type: 'credit',
-        amount: order.riderPayout,
-        status: 'pending',
-        description: `Delivery payout — order #${order._id.toString().slice(-4)}`,
-      });
-    }
-  }
-
-  res.json({ success: true, data: order });
 });
 
-// @desc   Request a payout of the rider's available (settled) balance
-// @route  POST /api/riders/me/payouts
+// @desc   Waybills sent to this rider from their public page
+// @route  GET /api/riders/me/waybills?scope=active|history
+// @access Private (rider)
+const getMyWaybills = asyncHandler(async (req, res) => {
+  const rider = await requireRider(req, res);
+  const history = req.query.scope === "history";
+
+  const waybills = await Waybill.find({
+    rider: rider._id,
+    status: history ? { $in: ["delivered", "cancelled"] } : { $in: ACTIVE_WAYBILL_STATUSES },
+  })
+    .sort(history ? "-updatedAt" : "createdAt")
+    .limit(history ? 50 : 100)
+    .lean();
+
+  res.json({ success: true, data: waybills });
+});
+
+// @desc   Move a waybill along: picked_up -> in_transit -> delivered (or cancel before pickup)
+// @route  PATCH /api/riders/me/waybills/:waybillId/status
+// @access Private (rider)
+const advanceWaybillStatus = asyncHandler(async (req, res) => {
+  const rider = await requireRider(req, res);
+  try {
+    const waybill = await advanceWaybill(rider._id, req.params.waybillId, req.body.status);
+    res.json({ success: true, data: waybill });
+  } catch (err) {
+    if (err instanceof WaybillError) throw withStatus(res, err);
+    throw err;
+  }
+});
+
+// @desc   Withdraw from the rider's balance to a bank account
+// @route  POST /api/riders/me/payouts   body: { bankCode, accountNumber, amount? }
 // @access Private (rider)
 const requestPayout = asyncHandler(async (req, res) => {
-  const rider = await Rider.findOne({ user: req.user._id });
-  if (!rider) {
-    res.status(404);
-    throw new Error('Rider profile not found');
-  }
+  const rider = await requireRider(req, res);
 
-  const [walletTotals] = await Promise.all([
-    Transaction.aggregate([
-      { $match: { rider: rider._id, status: 'settled' } },
-      {
-        $group: {
-          _id: null,
-          net: { $sum: { $cond: [{ $eq: ['$type', 'credit'] }, '$amount', { $multiply: ['$amount', -1] }] } },
-        },
-      },
-    ]),
-  ]);
-
-  const available = walletTotals[0]?.net || 0;
-  if (available <= 0) {
+  const amount = req.body.amount === undefined ? round2(rider.balance) : Number(req.body.amount);
+  if (!Number.isFinite(amount) || amount <= 0 || Math.abs(Math.round(amount * 100) - amount * 100) > 1e-6) {
     res.status(400);
-    throw new Error('No available balance to pay out.');
+    throw new Error("Enter a valid amount (at most 2 decimal places).");
+  }
+  if (amount < cfg.MIN_RIDER_PAYOUT_NGN) {
+    res.status(400);
+    throw new Error(`The minimum payout is ₦${cfg.MIN_RIDER_PAYOUT_NGN.toLocaleString("en-NG")}.`);
+  }
+  if (amount > rider.balance) {
+    res.status(400);
+    throw new Error(rider.balance > 0 ? `You can withdraw up to ₦${round2(rider.balance).toLocaleString("en-NG")}.` : "You have no balance to withdraw yet.");
   }
 
-  const payoutTx = await Transaction.create({
-    rider: rider._id,
-    type: 'debit',
-    amount: available,
-    status: 'pending', // clears in the weekly payout run
-    description: 'Payout request',
-  });
+  try {
+    const bank = await verifyBankAccount(req.body.bankCode, req.body.accountNumber);
+    const payout = await createPayout({
+      kind: "rider",
+      owner: rider._id,
+      amount,
+      bank,
+      label: `Rider payout ${req.user.name}`,
+    });
+    const fresh = await Rider.findById(rider._id).select("balance").lean();
+    res.status(201).json({
+      success: true,
+      message:
+        payout.status === "completed"
+          ? "Payout sent."
+          : "Your payout request has been received and is being processed.",
+      data: {
+        id: payout._id,
+        amount: payout.amount,
+        status: payout.status,
+        bank: maskBank(payout.bank),
+        balance: round2(fresh?.balance),
+      },
+    });
+  } catch (err) {
+    if (err instanceof PayoutError || err.statusCode) throw withStatus(res, err, 502);
+    throw err;
+  }
+});
 
-  res.json({ success: true, data: payoutTx });
+// @desc   The rider's payout history
+// @route  GET /api/riders/me/payouts
+// @access Private (rider)
+const getMyPayouts = asyncHandler(async (req, res) => {
+  const rider = await requireRider(req, res);
+  const payouts = await Payout.find({ rider: rider._id }).sort("-createdAt").limit(20).lean();
+  res.json({
+    success: true,
+    data: payouts.map((p) => ({
+      id: p._id,
+      amount: p.amount,
+      status: p.status,
+      bank: maskBank(p.bank),
+      createdAt: p.createdAt,
+    })),
+  });
 });
 
 module.exports = {
   getMyRiderProfile,
   setAvailability,
+  updatePage,
   getRiderDashboard,
   getActiveOrders,
   advanceOrderStatus,
+  getMyWaybills,
+  advanceWaybillStatus,
   requestPayout,
-  computeRiderPayout,
+  getMyPayouts,
 };

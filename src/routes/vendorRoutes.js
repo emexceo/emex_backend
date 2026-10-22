@@ -67,6 +67,6 @@ router.put("/:id/reviews", protect, authorize("customer"), upsertReview);
 // Parameterized route goes LAST among GETs on this path shape
 router.get("/:id", getVendorById);
 
-router.patch("/:id/approve", protect, authorize("admin"), approveVendor);
+router.patch("/:id/approve", protect, authorize("superadmin", "manager"), approveVendor);
 
 module.exports = router;

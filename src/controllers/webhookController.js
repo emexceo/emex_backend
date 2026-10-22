@@ -1,8 +1,13 @@
 const mongoose = require('mongoose');
 const Transaction = require('../models/Transaction');
 const User = require('../models/User');
+const Waybill = require('../models/Waybill');
+const Withdrawal = require('../models/Withdrawal');
+const Payout = require('../models/Payout');
+const { confirmPayment, WaybillError } = require('../services/waybillService');
+const { settlePayout } = require('../services/payouts');
 // The helper from the Paystack service module (HMAC-SHA512 check). Adjust the path.
-const { isValidWebhookSignature } = require('../services/korapayService');
+const { isValidWebhookSignature } = require('../services/paystackService');
 
 /**
  * Paystack signs the RAW request body (HMAC-SHA512, your secret key) and
@@ -44,6 +49,27 @@ async function handleChargeSuccess(data) {
 
   if (data.status !== 'success') {
     console.warn(`charge.success with status "${data.status}" for ${reference}; ignoring`);
+    return;
+  }
+
+  // A waybill payment: confirm it here too, so a client who pays and then
+  // closes the tab still ends up with a paid waybill.
+  const waybill = await Waybill.findOne({ 'payment.reference': reference });
+  if (waybill) {
+    try {
+      await confirmPayment(waybill, {
+        status: 'success',
+        currency: data.currency,
+        amountKobo: data.amount,
+      });
+    } catch (err) {
+      if (err instanceof WaybillError) {
+        // Wrong amount: log it for finance, but don't make Paystack retry forever.
+        console.error(`Waybill webhook rejected for ${reference}: ${err.message}`);
+        return;
+      }
+      throw err;
+    }
     return;
   }
 
@@ -96,7 +122,7 @@ async function handleChargeSuccess(data) {
     );
   }
 
-  transaction.status = amountMatches ? 's' : 'failed';
+  transaction.status = amountMatches ? 'success' : 'failed';
   if (amountMatches) transaction.confirmedAt = new Date();
   transaction.metadata = {
     ...transaction.metadata,
@@ -108,6 +134,35 @@ async function handleChargeSuccess(data) {
     currency: data.currency,
   };
   await transaction.save();
+}
+
+/**
+ * Final result of a payout we asked Paystack to send (vendor withdrawals,
+ * rider payouts and referral withdrawals all use transfers).
+ */
+async function handleTransferEvent(event, data) {
+  const reference = data.reference;
+  if (!reference) return;
+
+  const success = event === 'transfer.success';
+
+  const withdrawal = await Withdrawal.findOne({ reference });
+  if (withdrawal) {
+    if (['completed', 'failed'].includes(withdrawal.status)) return; // already final
+    withdrawal.status = success ? 'completed' : 'failed';
+    withdrawal.inFlight = false;
+    if (success) withdrawal.completedAt = new Date();
+    else withdrawal.failureReason = data.reason || event;
+    await withdrawal.save();
+    return;
+  }
+
+  const payout = await Payout.findOne({ reference });
+  if (payout) {
+    await settlePayout(payout, success ? 'completed' : 'failed', { reason: data.reason || event });
+    return;
+  }
+  console.warn(`${event} for unknown reference ${reference}`);
 }
 
 // @desc   Paystack payment webhook. Resolves (or records) the Transaction for
@@ -139,14 +194,17 @@ const handlePaystackWebhook = async (req, res) => {
 
   const { event, data } = payload;
 
-  // Only successful charges matter here. Acknowledge everything else so
+  const isTransfer = ['transfer.success', 'transfer.failed', 'transfer.reversed'].includes(event);
+
+  // Only charges and transfers matter here. Acknowledge everything else so
   // Paystack doesn't keep retrying events we don't handle.
-  if (event !== 'charge.success' || !data?.reference) {
+  if ((event !== 'charge.success' && !isTransfer) || !data?.reference) {
     return res.status(200).json({ success: true });
   }
 
   try {
-    await handleChargeSuccess(data);
+    if (isTransfer) await handleTransferEvent(event, data);
+    else await handleChargeSuccess(data);
     return res.status(200).json({ success: true });
   } catch (err) {
     // A non-2xx response makes Paystack retry (every few minutes at first,
@@ -157,4 +215,4 @@ const handlePaystackWebhook = async (req, res) => {
   }
 };
 
-module.exports = { handlePaystackWebhook };
+module.exports = { handlePaystackWebhook, handleChargeSuccess, handleTransferEvent };

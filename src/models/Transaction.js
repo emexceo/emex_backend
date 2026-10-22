@@ -20,9 +20,23 @@ const transactionSchema = new mongoose.Schema(
 
     vendorName: { type: String, trim: true },
 
+    // Set for rider earnings and payouts.
+    rider: { type: mongoose.Schema.Types.ObjectId, ref: "Rider", default: null, index: true },
+    // Set for waybill payments.
+    waybill: { type: mongoose.Schema.Types.ObjectId, ref: "Waybill", default: null },
+    description: { type: String, trim: true },
+
     type: {
       type: String,
-      enum: ["order_payment", "vendor_payout", "rider_payout", "refund"],
+      enum: [
+        "order_payment",
+        "waybill_payment",
+        "vendor_payout",
+        "rider_payout",
+        "rider_earning",
+        "referral_payout",
+        "refund",
+      ],
       required: true,
       index: true,
     },
@@ -49,8 +63,8 @@ const transactionSchema = new mongoose.Schema(
 
     method: {
       type: String,
-      enum: ["paystack"],
-      default: "bank_transfer",
+      enum: ["paystack", "bank_transfer", "points", "wallet"],
+      default: "paystack",
     },
 
     status: {

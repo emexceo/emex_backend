@@ -221,7 +221,7 @@ const IS_COMPLETED_EXPR = {
 // Only money the platform actually holds for the vendor: orders paid online.
 // Cash on delivery never passes through the wallet, and refunded orders drop
 // out because their payment status is no longer "paid".
-const ONLINE_PAID = { "payment.method": "paystack", "payment.status": "paid" };
+const ONLINE_PAID = { "payment.method": { $in: ["paystack", "points"] }, "payment.status": "paid" };
 
 /**
  * What the vendor is owed, at their share of each order: the items total.

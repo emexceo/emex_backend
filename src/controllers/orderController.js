@@ -1,60 +1,92 @@
+const crypto = require("crypto");
+const mongoose = require("mongoose");
+const jwt = require("jsonwebtoken");
 const asyncHandler = require("express-async-handler");
 const Order = require("../models/Order");
 const MenuItem = require("../models/MenuItem");
 const Vendor = require("../models/Vendor");
 const Rider = require("../models/Rider");
+const User = require("../models/User");
 const Transaction = require("../models/Transaction");
 const { getRoadDistanceKm } = require("../utils/geo");
-const { calculateDeliveryFee, calculateServiceFee } = require("../utils/fee");
-const { verifyTransaction } = require("../services/korapayService");
+const { calculateDeliveryFee, calculateServiceFee, riderEarning } = require("../utils/fee");
+const { maxPointsForOrder, pointsToNaira } = require("../utils/points");
+const { verifyTransaction } = require("../services/paystackService");
 const generatePickupCode = require("../utils/pickup");
+const cfg = require("../config/business");
+const { canViewOrder } = require("../services/orderAccess");
+const { broadcastOrder, emitTo } = require("../services/orderEvents");
+const { advanceRiderOrder, RiderOrderError } = require("../services/riderOrders");
+const { assignRiderToOrder } = require("../services/assignRider");
+const {
+  reservePoints,
+  restorePoints,
+  recordSpend,
+  refundOrderPoints,
+} = require("../services/points");
 
-// Emits a real-time event to everyone in an order's room (see src/sockets/index.js)
-const emitOrderUpdate = (req, order) => {
-  const io = req.app.get("io");
-  if (io) io.to(`order:${order._id}`).emit("order:update", order);
+const httpError = (message, statusCode = 400) => Object.assign(new Error(message), { statusCode });
+
+// Controllers throw with res.status() set; services throw errors that carry
+// their own statusCode. This keeps both working with the one error handler.
+const withStatus = (res, err, fallback = 400) => {
+  res.status(err.statusCode || fallback);
+  return err;
 };
 
+const MAX_ITEM_LINES = 50;
+const MAX_QUANTITY = 50;
+
+// ---------------------------------------------------------------------------
+// Pricing
+// ---------------------------------------------------------------------------
+
 // Rebuilds items + prices from the DB — never trust client-supplied prices.
-// Shared by placeOrder and getOrderQuote so both price the same way.
+// One query for the whole cart.
 async function priceItems(vendor, items) {
+  if (!Array.isArray(items) || items.length === 0) throw httpError("Order must contain at least one item");
+  if (items.length > MAX_ITEM_LINES) throw httpError("Too many items in one order");
+
+  const ids = items.map((i) => i?.menuItemId);
+  if (ids.some((id) => !mongoose.isValidObjectId(id))) throw httpError("One of the items in your cart is invalid");
+
+  const menuItems = await MenuItem.find({
+    _id: { $in: ids },
+    vendor: vendor._id,
+    isAvailable: true,
+  }).lean();
+  const byId = new Map(menuItems.map((m) => [String(m._id), m]));
+
   let itemsTotal = 0;
   const orderItems = [];
 
   for (const reqItem of items) {
-    const menuItem = await MenuItem.findOne({
-      _id: reqItem.menuItemId,
-      vendor: vendor._id,
-      isAvailable: true,
-    });
-    if (!menuItem) {
-      const err = new Error(`Menu item ${reqItem.menuItemId} is unavailable`);
-      err.statusCode = 400;
-      throw err;
-    }
+    const menuItem = byId.get(String(reqItem.menuItemId));
+    if (!menuItem) throw httpError(`Menu item ${reqItem.menuItemId} is unavailable`);
 
     let unitPrice = menuItem.price;
     const selectedOptions = [];
     (reqItem.selectedOptions || []).forEach((sel) => {
-      const group = menuItem.optionGroups.find((g) => g.name === sel.groupName);
-      const choice = group?.choices.find((c) => c.name === sel.choiceName);
+      const group = menuItem.optionGroups?.find((g) => g.name === sel.groupName);
+      const choice = group?.choices?.find((c) => c.name === sel.choiceName);
       if (choice) {
-        unitPrice += choice.priceModifier;
+        unitPrice += choice.priceModifier || 0;
         selectedOptions.push({
           groupName: sel.groupName,
           choiceName: choice.name,
-          priceModifier: choice.priceModifier,
+          priceModifier: choice.priceModifier || 0,
         });
       }
     });
 
-    const quantity = Math.max(1, parseInt(reqItem.quantity, 10) || 1);
+    const quantity = Math.min(MAX_QUANTITY, Math.max(1, parseInt(reqItem.quantity, 10) || 1));
     const subtotal = unitPrice * quantity;
     itemsTotal += subtotal;
 
     orderItems.push({
       menuItem: menuItem._id,
       name: menuItem.name,
+      image: menuItem.image,
       unitPrice,
       quantity,
       selectedOptions,
@@ -65,110 +97,178 @@ async function priceItems(vendor, items) {
   return { itemsTotal, orderItems };
 }
 
-// Computes road distance from the vendor's stored location to the
-// customer's submitted coords. Pickup orders have no distance/delivery fee.
+// Road distance from the vendor to the customer. Pickup orders have none.
 async function priceDistance({ orderType, vendor, coords }) {
   if (orderType !== "delivery") return null;
 
-  if (!coords?.lat || !coords?.lng) {
-    const err = new Error(
-      "Delivery coordinates are required for delivery orders",
-    );
-    err.statusCode = 400;
-    throw err;
+  const lat = Number(coords?.lat);
+  const lng = Number(coords?.lng);
+  if (!Number.isFinite(lat) || !Number.isFinite(lng)) {
+    throw httpError("Delivery coordinates are required for delivery orders");
   }
-  if (!vendor.location?.coordinates) {
-    const err = new Error("Vendor location is not configured");
-    err.statusCode = 500;
-    throw err;
-  }
+  if (!vendor.location?.coordinates?.length) throw httpError("Vendor location is not configured", 500);
 
   const [vendorLng, vendorLat] = vendor.location.coordinates; // GeoJSON is [lng, lat]
-  const { distanceKm, isRoadDistance } = await getRoadDistanceKm(
-    vendorLat,
-    vendorLng,
-    coords.lat,
-    coords.lng,
-  );
+  const { distanceKm, isRoadDistance } = await getRoadDistanceKm(vendorLat, vendorLng, lat, lng);
   if (!isRoadDistance) {
-    console.warn(
-      `Order pricing fell back to straight-line distance for vendor ${vendor._id}`,
-    );
+    console.warn(`Order pricing fell back to straight-line distance for vendor ${vendor._id}`);
   }
   return distanceKm;
+}
+
+// A signed copy of the numbers the customer was shown. Placing the order with
+// it means the fees can't drift between "see the price" and "pay" (distance
+// routing can return slightly different answers on two calls, and the
+// customer has already paid by the time the order request arrives). It is
+// bound to the user, vendor, order type and the exact cart, so it can't be
+// reused for anything else, and it expires.
+const QUOTE_TTL = "30m";
+const QUOTE_AUDIENCE = "order-quote";
+
+const cartHash = (orderItems) =>
+  crypto
+    .createHash("sha256")
+    .update(
+      JSON.stringify(
+        orderItems
+          .map((i) => [
+            String(i.menuItem),
+            i.quantity,
+            i.selectedOptions.map((o) => `${o.groupName}:${o.choiceName}`).sort(),
+          ])
+          .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)),
+      ),
+    )
+    .digest("hex");
+
+function signQuote({ userId, vendorId, orderType, orderItems, itemsTotal, deliveryFee, serviceFee, distanceKm }) {
+  return jwt.sign(
+    {
+      u: String(userId),
+      v: String(vendorId),
+      t: orderType,
+      h: cartHash(orderItems),
+      it: itemsTotal,
+      df: deliveryFee,
+      sf: serviceFee,
+      km: distanceKm,
+    },
+    process.env.JWT_SECRET,
+    { expiresIn: QUOTE_TTL, audience: QUOTE_AUDIENCE },
+  );
+}
+
+function readQuote(token, { userId, vendorId, orderType, orderItems }) {
+  if (!token || typeof token !== "string") return null;
+  try {
+    const q = jwt.verify(token, process.env.JWT_SECRET, { audience: QUOTE_AUDIENCE });
+    if (
+      q.u !== String(userId) ||
+      q.v !== String(vendorId) ||
+      q.t !== orderType ||
+      q.h !== cartHash(orderItems)
+    ) {
+      return null;
+    }
+    return { itemsTotal: q.it, deliveryFee: q.df, serviceFee: q.sf, distanceKm: q.km };
+  } catch {
+    return null;
+  }
+}
+
+async function computePricing({ vendor, items, orderType, coords }) {
+  const { itemsTotal, orderItems } = await priceItems(vendor, items);
+  const itemCount = orderItems.reduce((sum, i) => sum + i.quantity, 0);
+  const distanceKm = await priceDistance({ orderType, vendor, coords });
+  const deliveryFee = calculateDeliveryFee({ orderType, distanceKm });
+  const serviceFee = calculateServiceFee({ itemsTotal, itemCount });
+  return { itemsTotal, orderItems, distanceKm, deliveryFee, serviceFee };
 }
 
 // @desc   Preview delivery/service fees for a would-be order (no order created)
 // @route  POST /api/orders/quote
 // @access Private (customer)
 const getOrderQuote = asyncHandler(async (req, res) => {
-  const { vendorId, items, orderType, coords } = req.body;
+  const { vendorId, items, orderType, coords, usePoints } = req.body;
 
+  if (!["delivery", "pickup"].includes(orderType)) {
+    res.status(400);
+    throw new Error("Order type must be either delivery or pickup");
+  }
+  if (!mongoose.isValidObjectId(vendorId)) {
+    res.status(404);
+    throw new Error("Vendor not found");
+  }
   const vendor = await Vendor.findById(vendorId);
   if (!vendor) {
     res.status(404);
     throw new Error("Vendor not found");
   }
-  if (!items || items.length === 0) {
-    res.status(400);
-    throw new Error("Order must contain at least one item");
-  }
 
-  let itemsTotal, orderItems;
+  let pricing;
   try {
-    ({ itemsTotal, orderItems } = await priceItems(vendor, items));
+    pricing = await computePricing({ vendor, items, orderType, coords });
   } catch (err) {
-    res.status(err.statusCode || 400);
-    throw err;
-  }
-  const itemCount = orderItems.reduce((sum, i) => sum + i.quantity, 0);
-
-  let distanceKm;
-  try {
-    distanceKm = await priceDistance({ orderType, vendor, coords });
-  } catch (err) {
-    res.status(err.statusCode || 400);
-    throw err;
+    throw withStatus(res, err);
   }
 
-  const deliveryFee = calculateDeliveryFee({ orderType, distanceKm });
-  const serviceFee = calculateServiceFee({ itemsTotal, itemCount });
+  const { itemsTotal, orderItems, distanceKm, deliveryFee, serviceFee } = pricing;
   const discount = 0;
   const total = itemsTotal + deliveryFee + serviceFee - discount;
 
+  // Points the customer could spend on this order, and what is left to pay.
+  const me = await User.findById(req.user._id).select("points").lean();
+  const balance = me?.points || 0;
+  const maxPoints = maxPointsForOrder(balance, total);
+  const pointsApplied = usePoints ? maxPoints : 0;
+  const pointsValue = pointsToNaira(pointsApplied);
+
   res.json({
     success: true,
-    data: { itemsTotal, distanceKm, deliveryFee, serviceFee, discount, total },
+    data: {
+      itemsTotal,
+      distanceKm,
+      deliveryFee,
+      serviceFee,
+      discount,
+      total,
+      points: {
+        balance,
+        nairaPerPoint: cfg.NAIRA_PER_POINT,
+        maxUsable: maxPoints,
+        applied: pointsApplied,
+        value: pointsValue,
+      },
+      payable: Math.max(0, total - pointsValue), // what still goes through Paystack
+      quoteToken: signQuote({
+        userId: req.user._id,
+        vendorId: vendor._id,
+        orderType,
+        orderItems,
+        itemsTotal,
+        deliveryFee,
+        serviceFee,
+        distanceKm,
+      }),
+    },
   });
 });
 
-const PAYMENT_METHODS = ["paystack", "cash_on_delivery"];
+// ---------------------------------------------------------------------------
+// Placing an order
+// ---------------------------------------------------------------------------
 
 // The client sends deliveryAddress = { address, instructions, coords: { lat, lng, displayName } }.
 // The Order model stores { address, instructions, location: { type: "Point", coordinates: [lng, lat] } }.
-// Passing the client's object straight through would drop `coords` (it isn't
-// in the schema) and leave the location at its [0, 0] default, which also
-// makes the delivery-area check treat every order as having no location.
-//
-// The stored `address` is the geocoder's full display name, e.g.
-// "Abak Road, Uyo, Akwa Ibom State, 520103, Nigeria". If the client didn't
-// send one, it falls back to the address the customer typed.
 function buildDeliveryAddress({ address, instructions, coords } = {}) {
-  const displayName =
-    typeof coords?.displayName === "string" ? coords.displayName.trim() : "";
+  const displayName = typeof coords?.displayName === "string" ? coords.displayName.trim() : "";
   const lat = Number(coords?.lat);
   const lng = Number(coords?.lng);
-  const hasPoint =
-    coords?.lat != null &&
-    coords?.lng != null &&
-    Number.isFinite(lat) &&
-    Number.isFinite(lng);
+  const hasPoint = coords?.lat != null && coords?.lng != null && Number.isFinite(lat) && Number.isFinite(lng);
 
   return {
-    address: displayName || address,
-    instructions,
-    // GeoJSON order is [lng, lat]. Left out when there are no coordinates, so
-    // the schema default applies.
+    address: String(displayName || address || "").slice(0, 300),
+    instructions: instructions ? String(instructions).slice(0, 300) : undefined,
     ...(hasPoint && { location: { type: "Point", coordinates: [lng, lat] } }),
   };
 }
@@ -177,8 +277,7 @@ function buildDeliveryAddress({ address, instructions, coords } = {}) {
 // @route  POST /api/orders
 // @access Private (customer)
 const placeOrder = asyncHandler(async (req, res) => {
-  const { vendorId, items, orderType, deliveryAddress, payment, pricing } =
-    req.body;
+  const { vendorId, items, orderType, deliveryAddress, payment, quoteToken } = req.body;
 
   // --- Basic validation (cheap checks first, before any DB/network work) ---
   if (!["delivery", "pickup"].includes(orderType)) {
@@ -189,6 +288,10 @@ const placeOrder = asyncHandler(async (req, res) => {
     res.status(400);
     throw new Error("Order must contain at least one item");
   }
+  if (!mongoose.isValidObjectId(vendorId)) {
+    res.status(404);
+    throw new Error("Vendor not found");
+  }
 
   const isPickup = orderType === "pickup";
   if (!isPickup && !deliveryAddress) {
@@ -196,10 +299,25 @@ const placeOrder = asyncHandler(async (req, res) => {
     throw new Error("A delivery address is required for delivery orders");
   }
 
-  const method = payment?.provider || "cash_on_delivery";
-  if (!PAYMENT_METHODS.includes(method)) {
+  const requestedPoints = Number(req.body.pointsToUse ?? 0);
+  if (!Number.isInteger(requestedPoints) || requestedPoints < 0) {
+    res.status(400);
+    throw new Error("Points to use must be a whole number");
+  }
+
+  // `provider` may be omitted when points cover the whole order.
+  let method = payment?.provider || (requestedPoints > 0 ? "paystack" : "cash_on_delivery");
+  if (!["paystack", "cash_on_delivery"].includes(method)) {
     res.status(400);
     throw new Error("Unsupported payment method");
+  }
+  if (method === "cash_on_delivery" && !cfg.ALLOW_COD) {
+    res.status(400);
+    throw new Error("Cash on delivery is not available. Please pay online.");
+  }
+  if (method === "cash_on_delivery" && requestedPoints > 0) {
+    res.status(400);
+    throw new Error("Points can't be combined with cash on delivery");
   }
 
   // --- Vendor ---
@@ -213,166 +331,201 @@ const placeOrder = asyncHandler(async (req, res) => {
     throw new Error("This vendor is currently closed");
   }
 
-  // --- Pricing (always recomputed server-side from the DB) ---
-  let itemsTotal, orderItems;
+  // --- Pricing (always from the DB; a signed quote only locks the fees) ---
+  let itemsTotal;
+  let orderItems;
+  let deliveryFee;
+  let serviceFee;
   try {
-    ({ itemsTotal, orderItems } = await priceItems(vendor, items));
-  } catch (err) {
-    res.status(err.statusCode || 400);
-    throw err;
-  }
-
-  const total = pricing.total;
-  const deliveryFee = pricing.deliveryFee;
-  const serviceFee = pricing.serviceFee;
-
-  const pickUpCode = isPickup ? generatePickupCode(7) : undefined;
-
-  // --- Payment ---
-  let paymentDoc = { method, status: "pending" };
-  let transaction = null;
-
-  if (method === "paystack") {
-    const reference = payment?.reference;
-    if (!reference || typeof reference !== "string") {
-      res.status(400);
-      throw new Error(
-        "A payment reference is required for this payment method",
-      );
+    ({ orderItems } = await priceItems(vendor, items));
+    const locked = readQuote(quoteToken, {
+      userId: req.user._id,
+      vendorId: vendor._id,
+      orderType,
+      orderItems,
+    });
+    if (locked) {
+      ({ itemsTotal, deliveryFee, serviceFee } = locked);
+    } else {
+      ({ itemsTotal, orderItems, deliveryFee, serviceFee } = await computePricing({
+        vendor,
+        items,
+        orderType,
+        coords: deliveryAddress?.coords,
+      }));
     }
+  } catch (err) {
+    throw withStatus(res, err);
+  }
+  const total = itemsTotal + deliveryFee + serviceFee;
 
-    // A reference should only ever back one order. (The unique index on
-    // payment.reference is the real guarantee; this just fails fast.)
+  // --- Points ---
+  const customer = await User.findById(req.user._id).select("points").lean();
+  if (requestedPoints > maxPointsForOrder(customer?.points || 0, total)) {
+    res.status(400);
+    throw new Error("You can't use that many points on this order.");
+  }
+  const pointsValue = pointsToNaira(requestedPoints);
+  const amountDue = Math.max(0, total - pointsValue); // what Paystack must have charged
+  if (amountDue === 0) method = "points";
+
+  // --- Payment reference ---
+  let reference;
+  if (method === "paystack") {
+    reference = payment?.reference;
+    if (!reference || typeof reference !== "string" || reference.length > 100) {
+      res.status(400);
+      throw new Error("A payment reference is required for this payment method");
+    }
     if (await Order.exists({ "payment.reference": reference })) {
       res.status(409);
       throw new Error("This payment reference has already been used");
     }
-
-    // Ask Paystack directly; never trust the frontend callback.
-    let verified;
-    try {
-      verified = await verifyTransaction(reference);
-    } catch (err) {
-      console.error("Paystack verification failed:", err.message);
-      res.status(502);
-      throw new Error(
-        "Could not verify payment with Paystack. Please try again shortly.",
-      );
-    }
-
-    if (verified.status !== "success") {
-      const stillProcessing = ["ongoing", "pending", "processing"].includes(
-        verified.status,
-      );
-      res.status(stillProcessing ? 409 : 402);
-      throw new Error(
-        stillProcessing
-          ? "Your payment is still being processed. Please wait a moment and try again."
-          : "Payment was not successful. Please try again.",
-      );
-    }
-
-    // Paid, but is it the right amount? Compare in kobo to avoid float issues.
-    if (
-      verified.currency !== "NGN" ||
-      verified.amountKobo !== Math.round(total * 100)
-    ) {
-      console.error(
-        `Paystack amount mismatch for ${reference}: paid ${verified.amountKobo} kobo, expected ${Math.round(total * 100)}`,
-      );
-      res.status(400);
-      throw new Error(
-        "The amount paid does not match the order total. Please contact support.",
-      );
-    }
-
-    paymentDoc = {
-      method,
-      status: "paid",
-      reference,
-      amount: total,
-      currency: "NGN",
-    };
-
-    // The webhook and this request race each other; whichever arrives first
-    // creates the Transaction record, the other reuses it. Adjust the fields
-    // below to match your Transaction schema.
-    transaction = await Transaction.findOneAndUpdate(
-      { reference },
-      {
-        $setOnInsert: {
-          reference,
-          provider: "paystack",
-          amount: total,
-          currency: "NGN",
-          status: "success",
-        },
-      },
-      { upsert: true, new: true },
-    );
   }
 
-  // --- Create the order ---
-  let order;
-  try {
-    order = await Order.create({
-      customer: req.user._id,
-      vendor: vendor._id,
-      vendorName: vendor.businessName,
-      image: vendor.profileImage,
-      orderType,
-      items: orderItems,
-      deliveryAddress: isPickup
-        ? undefined
-        : buildDeliveryAddress(deliveryAddress),
-      pricing: { itemsTotal, deliveryFee, serviceFee, discount: 0, total },
-      payment: paymentDoc,
-      status: "pending",
-      statusHistory: [{ status: "pending", changedAt: new Date() }],
-      pickupcode: pickUpCode,
-      delivery: !isPickup,
-    });
-  } catch (err) {
-    // Two requests with the same reference got past the check above at the
-    // same time; the unique index let only one through.
-    if (err.code === 11000) {
-      res.status(409);
-      throw new Error("This payment reference has already been used");
+  // Take the points first. If anything below fails they are put back.
+  let balanceAfter = null;
+  if (requestedPoints > 0) {
+    try {
+      balanceAfter = await reservePoints(req.user._id, requestedPoints);
+    } catch (err) {
+      throw withStatus(res, err, 409);
     }
+  }
+
+  try {
+    let transaction = null;
+
+    if (method === "paystack") {
+      // Ask Paystack directly; never trust the frontend callback.
+      let verified;
+      try {
+        verified = await verifyTransaction(reference);
+      } catch (err) {
+        console.error("Paystack verification failed:", err.message);
+        res.status(502);
+        throw new Error("Could not verify payment with Paystack. Please try again shortly.");
+      }
+
+      if (verified.status !== "success") {
+        const stillProcessing = ["ongoing", "pending", "processing"].includes(verified.status);
+        res.status(stillProcessing ? 409 : 402);
+        throw new Error(
+          stillProcessing
+            ? "Your payment is still being processed. Please wait a moment and try again."
+            : "Payment was not successful. Please try again.",
+        );
+      }
+
+      // Paid, but is it the right amount? Compare in kobo to avoid float issues.
+      if (verified.currency !== "NGN" || verified.amountKobo !== Math.round(amountDue * 100)) {
+        console.error(
+          `Paystack amount mismatch for ${reference}: paid ${verified.amountKobo} kobo, expected ${Math.round(amountDue * 100)}`,
+        );
+        res.status(400);
+        throw new Error("The amount paid does not match the order total. Please contact support.");
+      }
+
+      // The webhook and this request race each other; whichever arrives first
+      // creates the Transaction record, the other reuses it.
+      transaction = await Transaction.findOneAndUpdate(
+        { reference },
+        {
+          $setOnInsert: {
+            reference,
+            type: "order_payment",
+            method: "paystack",
+            amount: amountDue,
+            currency: "NGN",
+            status: "success",
+            confirmedAt: new Date(),
+          },
+        },
+        { upsert: true, new: true },
+      );
+    }
+
+    // --- Create the order ---
+    let order;
+    try {
+      order = await Order.create({
+        customer: req.user._id,
+        vendor: vendor._id,
+        vendorName: vendor.businessName,
+        image: vendor.profileImage,
+        orderType,
+        items: orderItems,
+        deliveryAddress: isPickup ? undefined : buildDeliveryAddress(deliveryAddress),
+        pricing: { itemsTotal, deliveryFee, serviceFee, discount: 0, total },
+        payment: {
+          method,
+          status: "paid",
+          reference,
+          amount: amountDue,
+          currency: "NGN",
+          pointsUsed: requestedPoints,
+          pointsValue,
+        },
+        riderPayout: isPickup ? 0 : riderEarning(deliveryFee),
+        status: "pending",
+        statusHistory: [{ status: "pending", changedAt: new Date() }],
+        pickupcode: isPickup ? generatePickupCode(7) : undefined,
+        delivery: !isPickup,
+      });
+    } catch (err) {
+      // Two requests with the same reference got past the check above at the
+      // same time; the unique index let only one through.
+      if (err.code === 11000) {
+        res.status(409);
+        throw new Error("This payment reference has already been used");
+      }
+      throw err;
+    }
+
+    if (requestedPoints > 0) {
+      await recordSpend({
+        userId: req.user._id,
+        points: requestedPoints,
+        balanceAfter,
+        type: "order_payment",
+        order: order._id,
+        note: `Order #${String(order._id).slice(-4)}`,
+      });
+    }
+
+    // Link the payment record to the order. The order exists and is paid for,
+    // so a failure here is logged rather than failing the request.
+    if (transaction) {
+      try {
+        transaction.user = req.user._id;
+        transaction.order = order._id;
+        transaction.vendor = vendor._id;
+        transaction.vendorName = vendor.businessName;
+        await transaction.save();
+      } catch (err) {
+        console.error(`Could not link transaction ${transaction.reference} to order ${order._id}:`, err.message);
+      }
+    }
+
+    await broadcastOrder(order);
+    emitTo(`vendor:${vendor._id}`, "order:new", order);
+
+    return res.status(201).json({ success: true, data: order });
+  } catch (err) {
+    if (requestedPoints > 0) await restorePoints(req.user._id, requestedPoints);
     throw err;
   }
-
-  // Link the payment record to the order. The order already exists and is
-  // paid for, so a failure here is logged rather than failing the request.
-  if (transaction) {
-    try {
-      transaction.user = req.user._id;
-      transaction.order = order._id;
-      transaction.vendor = vendor._id;
-      transaction.vendorName = vendor.businessName;
-      await transaction.save();
-    } catch (err) {
-      console.error(
-        `Could not link transaction ${transaction.reference} to order ${order._id}:`,
-        err.message,
-      );
-    }
-  }
-
-  emitOrderUpdate(req, order);
-  // Notify the vendor's dashboard room of a new incoming order
-  const io = req.app.get("io");
-  if (io) io.to(`vendor:${vendor._id}`).emit("order:new", order);
-
-  return res.status(201).json({ success: true, data: order });
 });
+
+// ---------------------------------------------------------------------------
+// Reading orders
+// ---------------------------------------------------------------------------
+
 // @desc   Get logged-in customer's orders
 // @route  GET /api/orders/my
 // @access Private (customer)
 const getMyOrders = asyncHandler(async (req, res) => {
-  const orders = await Order.find({ customer: req.user._id }).sort(
-    "-createdAt",
-  );
+  const orders = await Order.find({ customer: req.user._id }).sort("-createdAt").limit(200).lean();
   res.json({ success: true, count: orders.length, data: orders });
 });
 
@@ -380,17 +533,19 @@ const getMyOrders = asyncHandler(async (req, res) => {
 // @route  GET /api/orders/vendor?status=pending
 // @access Private (vendor)
 const getVendorOrders = asyncHandler(async (req, res) => {
-  const vendor = await Vendor.findOne({ owner: req.user._id });
+  const vendor = await Vendor.findOne({ owner: req.user._id }).select("_id");
   if (!vendor) {
     res.status(404);
     throw new Error("Vendor profile not found");
   }
   const query = { vendor: vendor._id };
-  if (req.query.status) query.status = req.query.status;
+  if (typeof req.query.status === "string") query.status = req.query.status;
 
   const orders = await Order.find(query)
     .sort("-createdAt")
-    .populate("customer", "name phone");
+    .limit(300)
+    .populate("customer", "name phone")
+    .lean();
   res.json({ success: true, count: orders.length, data: orders });
 });
 
@@ -398,18 +553,17 @@ const getVendorOrders = asyncHandler(async (req, res) => {
 // @route  GET /api/orders/rider
 // @access Private (rider)
 const getRiderOrders = asyncHandler(async (req, res) => {
-  const rider = await Rider.findOne({ user: req.user._id });
+  const rider = await Rider.findOne({ user: req.user._id }).select("_id");
   if (!rider) {
     res.status(404);
     throw new Error("Rider profile not found");
   }
-  const orders = await Order.find({
-    rider: rider._id,
-    status: { $ne: "delivered" },
-  })
+  const orders = await Order.find({ rider: rider._id, status: { $ne: "delivered" } })
     .sort("-createdAt")
+    .limit(100)
     .populate("vendor", "businessName address location")
-    .populate("customer", "name phone");
+    .populate("customer", "name phone")
+    .lean();
   res.json({ success: true, count: orders.length, data: orders });
 });
 
@@ -417,21 +571,44 @@ const getRiderOrders = asyncHandler(async (req, res) => {
 // @route  GET /api/orders/:id
 // @access Private
 const getOrderById = asyncHandler(async (req, res) => {
+  if (!mongoose.isValidObjectId(req.params.id)) {
+    res.status(404);
+    throw new Error("Order not found");
+  }
   const order = await Order.findById(req.params.id)
-    .populate("vendor", "businessName address location contactPhone")
+    .populate("vendor", "businessName address location contactPhone owner")
     .populate("customer", "name phone")
-    .populate({
-      path: "rider",
-      populate: { path: "user", select: "name phone" },
-    });
+    .populate({ path: "rider", populate: { path: "user", select: "name phone" } });
 
-  if (!order) {
+  // Same answer for "doesn't exist" and "not yours", so ids can't be probed.
+  if (!order || !(await canViewOrder(req.user, order))) {
     res.status(404);
     throw new Error("Order not found");
   }
 
-  res.json({ success: true, data: order });
+  const data = order.toObject();
+  if (data.vendor) delete data.vendor.owner;
+  res.json({ success: true, data });
 });
+
+// ---------------------------------------------------------------------------
+// Status changes
+// ---------------------------------------------------------------------------
+
+// What a vendor may move an order to, by its current status.
+const VENDOR_NEXT = {
+  pending: ["confirmed", "cancelled"],
+  confirmed: ["preparing", "cancelled"],
+  preparing: ["ready_for_pickup", "cancelled"],
+};
+
+// Takes the order out of play: frees the rider's slot, returns points.
+async function releaseCancelledOrder(order) {
+  if (order.rider) {
+    await Rider.updateOne({ _id: order.rider }, { $pull: { currentOrders: order._id } });
+  }
+  await refundOrderPoints(order);
+}
 
 // @desc   Vendor updates order status (confirmed -> preparing -> ready_for_pickup)
 // @route  PATCH /api/orders/:id/status
@@ -444,118 +621,88 @@ const updateOrderStatusByVendor = asyncHandler(async (req, res) => {
     throw new Error(`Vendor cannot set status to '${status}'`);
   }
 
-  const vendor = await Vendor.findOne({ owner: req.user._id });
-  const order = await Order.findOne({ _id: req.params.id, vendor: vendor._id });
+  const vendor = await Vendor.findOne({ owner: req.user._id }).select("_id");
+  const order =
+    vendor && mongoose.isValidObjectId(req.params.id)
+      ? await Order.findOne({ _id: req.params.id, vendor: vendor._id })
+      : null;
   if (!order) {
     res.status(404);
     throw new Error("Order not found");
+  }
+  if (!(VENDOR_NEXT[order.status] || []).includes(status)) {
+    res.status(400);
+    throw new Error(
+      `An order that is "${order.status.replaceAll("_", " ")}" can't move to "${status.replaceAll("_", " ")}".`,
+    );
   }
 
   order.pushStatus(status, note);
-  if (status === "cancelled")
-    order.cancelReason = note || "Cancelled by vendor";
+  if (status === "cancelled") order.cancelReason = note ? String(note).slice(0, 300) : "Cancelled by vendor";
   await order.save();
+  if (status === "cancelled") await releaseCancelledOrder(order);
 
-  emitOrderUpdate(req, order);
+  await broadcastOrder(order);
   res.json({ success: true, data: order });
 });
 
-// @desc   Assign an available rider to an order (auto-pick nearest available rider)
+// @desc   Vendor asks for a rider for an order that is ready (auto-picks the nearest available rider)
 // @route  POST /api/orders/:id/assign-rider
-// @access Private (vendor or admin)
+// @access Private (vendor)
 const assignRider = asyncHandler(async (req, res) => {
-  const order = await Order.findById(req.params.id).populate("vendor");
+  const vendor = await Vendor.findOne({ owner: req.user._id }).select("_id");
+  const order =
+    vendor && mongoose.isValidObjectId(req.params.id)
+      ? await Order.findOne({ _id: req.params.id, vendor: vendor._id }).select("status delivery")
+      : null;
   if (!order) {
     res.status(404);
     throw new Error("Order not found");
   }
-  if (order.status !== "ready_for_pickup") {
+  if (order.status !== "ready_for_pickup" || order.delivery === false) {
     res.status(400);
-    throw new Error("Order must be ready_for_pickup before assigning a rider");
+    throw new Error("Order must be a delivery order that is ready_for_pickup before assigning a rider");
   }
 
-  let rider;
-  if (req.body.riderId) {
-    rider = await Rider.findOne({
-      _id: req.body.riderId,
-      isAvailable: true,
-      isApproved: true,
+  const result = await new Promise((resolve) => {
+    assignRiderToOrder(order._id, resolve).catch((err) => {
+      console.error("assignRiderToOrder failed:", err);
+      resolve({ success: false, message: "Could not assign a rider. Please try again." });
     });
-  } else {
-    // Auto-assign nearest available rider to the vendor's location
-    rider = await Rider.findOne({
-      isAvailable: true,
-      isApproved: true,
-      currentLocation: {
-        $near: {
-          $geometry: order.vendor.location,
-        },
-      },
-    });
-  }
-
-  if (!rider) {
+  });
+  if (!result.success) {
     res.status(404);
-    throw new Error("No available riders found");
+    throw new Error(result.message || "No available riders found");
   }
-
-  order.rider = rider._id;
-  order.pushStatus("rider_assigned");
-  await order.save();
-
-  rider.isAvailable = false;
-  rider.currentOrder = order._id;
-  await rider.save();
-
-  emitOrderUpdate(req, order);
-  const io = req.app.get("io");
-  if (io) io.to(`rider:${rider._id}`).emit("order:assigned", order);
-
-  res.json({ success: true, data: order });
+  await broadcastOrder(order._id);
+  res.json({ success: true, data: result.order, manual: !!result.manual, message: result.message });
 });
 
 // @desc   Rider updates status (picked_up -> on_the_way -> delivered)
 // @route  PATCH /api/orders/:id/rider-status
 // @access Private (rider)
 const updateOrderStatusByRider = asyncHandler(async (req, res) => {
-  const { status } = req.body;
-  const allowed = ["picked_up", "on_the_way", "delivered"];
-  if (!allowed.includes(status)) {
-    res.status(400);
-    throw new Error(`Rider cannot set status to '${status}'`);
-  }
-
-  const rider = await Rider.findOne({ user: req.user._id });
-  const order = await Order.findOne({ _id: req.params.id, rider: rider._id });
-  if (!order) {
+  const rider = await Rider.findOne({ user: req.user._id }).select("_id");
+  if (!rider || !mongoose.isValidObjectId(req.params.id)) {
     res.status(404);
     throw new Error("Order not found or not assigned to you");
   }
-
-  order.pushStatus(status);
-  if (status === "delivered") {
-    order.deliveredAt = new Date();
-    if (order.payment.method === "cash_on_delivery")
-      order.payment.status = "paid";
-    rider.isAvailable = true;
-    rider.currentOrder = null;
-    rider.numDeliveries += 1;
-    await rider.save();
+  try {
+    const order = await advanceRiderOrder(rider._id, req.params.id, req.body.status);
+    res.json({ success: true, data: order });
+  } catch (err) {
+    if (err instanceof RiderOrderError) throw withStatus(res, err);
+    throw err;
   }
-  await order.save();
-
-  emitOrderUpdate(req, order);
-  res.json({ success: true, data: order });
 });
 
 // @desc   Customer cancels an order (only while pending/confirmed)
 // @route  PATCH /api/orders/:id/cancel
 // @access Private (customer)
 const cancelOrder = asyncHandler(async (req, res) => {
-  const order = await Order.findOne({
-    _id: req.params.id,
-    customer: req.user._id,
-  });
+  const order = mongoose.isValidObjectId(req.params.id)
+    ? await Order.findOne({ _id: req.params.id, customer: req.user._id })
+    : null;
   if (!order) {
     res.status(404);
     throw new Error("Order not found");
@@ -565,11 +712,13 @@ const cancelOrder = asyncHandler(async (req, res) => {
     throw new Error("Order can no longer be cancelled");
   }
 
-  order.pushStatus("cancelled", req.body.reason);
-  order.cancelReason = req.body.reason || "Cancelled by customer";
+  const reason = req.body.reason ? String(req.body.reason).slice(0, 300) : undefined;
+  order.pushStatus("cancelled", reason);
+  order.cancelReason = reason || "Cancelled by customer";
   await order.save();
+  await releaseCancelledOrder(order);
 
-  emitOrderUpdate(req, order);
+  await broadcastOrder(order);
   res.json({ success: true, data: order });
 });
 
@@ -584,4 +733,8 @@ module.exports = {
   assignRider,
   updateOrderStatusByRider,
   cancelOrder,
+  // exported for tests
+  cartHash,
+  readQuote,
+  signQuote,
 };

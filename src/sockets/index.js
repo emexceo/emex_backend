@@ -3,6 +3,9 @@ const Rider = require("../models/Rider");
 const Order = require("../models/Order");
 const { assignRiderToOrder } = require("../services/assignRider");
 const { setIO, getIO } = require("./io");
+const { canViewOrder } = require("../services/orderAccess");
+const { advanceRiderOrder, RiderOrderError } = require("../services/riderOrders");
+const { broadcastOrder } = require("../services/orderEvents");
 
 /**
  * Real-time layer.
@@ -83,27 +86,40 @@ const initSockets = (io) => {
 
   io.on("connection", (socket) => {
     const { id: userId, role } = socket.user;
-    console.log(`User with ${socket.user.id} connected`);
 
     // Rider auto-joins their own notification room
     if (role === "rider") {
-      Rider.findOne({ user: userId }).then((rider) => {
-        if (rider) socket.join(`rider:${rider._id}`);
-      });
+      Rider.findOne({ user: userId })
+        .select("_id")
+        .then((rider) => {
+          if (rider) socket.join(`rider:${rider._id}`);
+        })
+        .catch((err) => console.error("[socket] rider room join failed:", err.message));
     }
 
     // Vendor auto-joins their dashboard room
     if (role === "vendor") {
       const Vendor = require("../models/Vendor");
-      Vendor.findOne({ owner: userId }).then((vendor) => {
-        if (vendor) socket.join(`vendor:${vendor._id}`);
-      });
+      Vendor.findOne({ owner: userId })
+        .select("_id")
+        .then((vendor) => {
+          if (vendor) socket.join(`vendor:${vendor._id}`);
+        })
+        .catch((err) => console.error("[socket] vendor room join failed:", err.message));
     }
 
-    // Any participant explicitly watches an order (customer opens tracking screen)
+    // A participant watches an order (customer opens the tracking screen).
+    // Only people who may see the order are let into its room.
     socket.on("order:watch", async (orderId) => {
-      console.log(`Watching this order ${orderId}`);
-      socket.join(`order:${orderId}`);
+      try {
+        if (!require("mongoose").isValidObjectId(orderId)) return;
+        const order = await Order.findById(orderId).select("customer vendor rider").lean();
+        if (order && (await canViewOrder({ id: userId, role }, order))) {
+          socket.join(`order:${orderId}`);
+        }
+      } catch (err) {
+        console.error("[socket] order:watch failed:", err.message);
+      }
     });
 
     socket.on("order:unwatch", (orderId) => {
@@ -141,7 +157,15 @@ const initSockets = (io) => {
           if (!rider || String(order.rider) !== String(rider._id)) {
             return fail(callback, "You can't update this order.");
           }
-          allowedNext = RIDER_TRANSITIONS[order.status] || [];
+          // Same code path as the REST route, so timestamps, earnings and
+          // the rider's stats are recorded no matter which one the app uses.
+          try {
+            const updated = await advanceRiderOrder(rider._id, orderId, status);
+            return respond(callback, { success: true, order: updated });
+          } catch (err) {
+            if (err instanceof RiderOrderError) return fail(callback, err.message);
+            throw err;
+          }
         } else {
           return fail(callback, "You can't update this order.");
         }
@@ -171,21 +195,14 @@ const initSockets = (io) => {
           return;
         }
 
-        // pushStatus keeps statusHistory in sync, which the customer's live
-        // tracking timeline is built from.
+        // pushStatus keeps statusHistory and timestamps in sync, which the
+        // customer's live tracking timeline is built from.
         order.pushStatus(status);
         await order.save();
 
-        // Notify everyone viewing this order
-        io.to(`order:${orderId}`).emit("order:update", order);
-
-        // The vendor dashboard shows the customer's name, so it needs the
-        // populated order. An unpopulated one would blank the name out.
-        const populated = await Order.findById(orderId).populate(
-          "customer",
-          "name",
-        );
-        io.to(`vendor:${order.vendor}`).emit("order:update", populated);
+        // Notify everyone viewing this order (populated, so names don't blank out)
+        await broadcastOrder(order);
+        const populated = await Order.findById(orderId).populate("customer", "name");
 
         // Respond to the requesting client
         respond(callback, { success: true, order: populated });
@@ -205,18 +222,13 @@ const initSockets = (io) => {
     socket.on("rider:location:update", async (payload) => {
       try {
         const { lng, lat } = payload || {};
-        console.log(`[socket] rider:location:update from user ${userId} (role "${role}")`, lat, lng);
 
-        // These used to return silently, which made "it isn't reaching the
-        // server" impossible to tell apart from "it arrived and was ignored".
-        if (role !== "rider") {
-          console.warn(
-            `[socket] location ignored: the token's role is "${role}", expected "rider"`,
-          );
-          return;
-        }
-        if (typeof lng !== "number" || typeof lat !== "number") {
-          console.warn("[socket] location ignored: lat/lng must be numbers", payload);
+        if (role !== "rider") return;
+        if (
+          typeof lng !== "number" || typeof lat !== "number" ||
+          !Number.isFinite(lng) || !Number.isFinite(lat) ||
+          Math.abs(lat) > 90 || Math.abs(lng) > 180
+        ) {
           return;
         }
 
@@ -225,10 +237,7 @@ const initSockets = (io) => {
           { currentLocation: { type: "Point", coordinates: [lng, lat] } },
           { new: true },
         );
-        if (!rider) {
-          console.warn(`[socket] location ignored: no Rider document for user ${userId}`);
-          return;
-        }
+        if (!rider) return;
         if (!rider.currentOrders?.length) return; // saved; no active order to broadcast to
 
         const updatedAt = new Date();

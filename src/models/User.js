@@ -26,6 +26,7 @@ const userSchema = new mongoose.Schema(
       unique: true,
       lowercase: true,
       trim: true,
+      match: [/^[^\s@]+@[^\s@]+\.[^\s@]+$/, "Enter a valid email address"],
     },
     // note: `unique: true` already creates an index, so we don't add schema.index({email:1}) separately
     phone: { type: String, required: true, trim: true },
@@ -36,6 +37,15 @@ const userSchema = new mongoose.Schema(
       default: "customer",
     },
     addresses: [addressSchema],
+
+    // --- Referrals & points ------------------------------------------------
+    // referralCode: what this user shares. Generated on first use (see
+    // services/points.js) so older accounts get one too.
+    referralCode: { type: String, unique: true, sparse: true, uppercase: true, trim: true },
+    referredBy: { type: mongoose.Schema.Types.ObjectId, ref: "User", default: null, index: true },
+    referralBonusPaid: { type: Boolean, default: false }, // the referrer has been paid for this user
+    points: { type: Number, default: 0, min: 0 }, // spendable balance; 1 point = NAIRA_PER_POINT
+    pointsEarned: { type: Number, default: 0, min: 0 }, // lifetime, never decreases
     isActive: { type: Boolean, default: true },
     isVerified: { type: Boolean, default: false },
 
@@ -54,7 +64,7 @@ const userSchema = new mongoose.Schema(
 userSchema.pre("save", async function () {
   if (!this.isModified("password")) return;
 
-  const salt = await bcrypt.genSalt(10);
+  const salt = await bcrypt.genSalt(12);
   this.password = await bcrypt.hash(this.password, salt);
 });
 

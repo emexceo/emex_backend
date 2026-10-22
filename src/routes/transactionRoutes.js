@@ -1,19 +1,20 @@
 const express = require('express');
 const router = express.Router();
 const {
-  createTransaction,
   getTransactionById,
   getMyTransactions,
   getAllTransactions,
   updateTransactionStatus,
 } = require('../controllers/transactionController');
-const { protect, authorize } = require('../middleware/auth'); // assumes an `authorize(...roles)` middleware exists
+const { protect, authorize } = require('../middleware/auth');
 
-router.post('/', protect, createTransaction);
+// Transactions are written by the server (checkout, webhooks, payouts), never
+// by the client, so there is no create route.
+const FINANCE = ['superadmin', 'finance'];
+
 router.get('/me', protect, getMyTransactions);
+router.get('/', protect, authorize(...FINANCE), getAllTransactions);
 router.get('/:id', protect, getTransactionById);
-
-router.get('/', protect, authorize('admin'), getAllTransactions);
-router.patch('/:id/status', protect, authorize('admin'), updateTransactionStatus);
+router.patch('/:id/status', protect, authorize(...FINANCE), updateTransactionStatus);
 
 module.exports = router;

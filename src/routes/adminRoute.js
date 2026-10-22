@@ -25,6 +25,8 @@ router.patch('/riders/:id/approve', allow('superadmin', 'logistics'), c.approveR
 
 router.get('/withdrawals', allow('superadmin', 'finance'), c.getWithdrawals);
 router.patch('/withdrawals/:id', allow('superadmin', 'finance'), c.updateWithdrawal);
+router.get('/waybills', allow('superadmin', 'logistics', 'finance'), c.getWaybills);
+router.patch('/waybills/:id/refunded', allow('superadmin', 'finance'), c.markWaybillRefunded);
 router.get('/transactions', allow('superadmin', 'finance'), c.getTransactions);
 
 module.exports = router;

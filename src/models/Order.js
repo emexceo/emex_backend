@@ -66,6 +66,7 @@ const orderSchema = new mongoose.Schema(
       ref: "Rider",
       default: null,
     },
+    orderType: { type: String, enum: ["delivery", "pickup"], default: "delivery" },
 
     items: [orderItemSchema],
 
@@ -87,9 +88,12 @@ const orderSchema = new mongoose.Schema(
     },
 
     payment: {
+      // "points" = the whole order was paid with referral points.
+      // A part-points order keeps its payment method ("paystack") and records
+      // the points in pointsUsed / pointsValue.
       method: {
         type: String,
-        enum: ["paystack", "cash_on_delivery"],
+        enum: ["paystack", "cash_on_delivery", "points"],
         default: "paystack",
       },
       status: {
@@ -98,14 +102,30 @@ const orderSchema = new mongoose.Schema(
         default: "pending",
       },
       reference: String,
+      amount: Number, // what was charged through Paystack (total minus points)
+      currency: { type: String, default: "NGN" },
+      pointsUsed: { type: Number, default: 0, min: 0 },
+      pointsValue: { type: Number, default: 0, min: 0 }, // naira those points covered
+      pointsRefunded: { type: Boolean, default: false },
     },
+    // What the rider earns for this delivery. Set when the order is placed,
+    // credited to the rider's revenue and balance once, on delivery.
     riderPayout: { type: Number, default: 0 },
+    riderCredited: { type: Boolean, default: false },
+    // Bumped when assignment finds no rider; lets the team see stuck orders.
+    assignAttempts: { type: Number, default: 0 },
 
     status: { type: String, enum: ORDER_STATUSES, default: "pending" },
     statusHistory: [statusHistorySchema],
 
+    // First time the order entered each status, e.g. statusTimestamps.picked_up.
+    // Written by pushStatus() so every code path records it the same way.
+    statusTimestamps: Object.fromEntries(ORDER_STATUSES.map((st) => [st, Date])),
+
     estimatedDeliveryAt: Date,
-    deliveredAt: Date,
+    pickedUpAt: Date, // rider collected the order from the vendor
+    deliveredAt: Date, // order handed to the customer
+    deliveryMinutes: Number, // deliveredAt - pickedUpAt, saved when delivered
     cancelReason: String,
     delivery: Boolean,
     pickupcode: String,
@@ -117,9 +137,30 @@ orderSchema.index({ customer: 1, createdAt: -1 });
 orderSchema.index({ vendor: 1, status: 1 });
 orderSchema.index({ rider: 1, status: 1 });
 
+// Unique when set. Partial (not sparse) because orders without a Paystack
+// reference (points / COD) simply don't have the field.
+orderSchema.index(
+  { "payment.reference": 1 },
+  { unique: true, partialFilterExpression: { "payment.reference": { $type: "string" } } },
+);
+
+// Moves the order to `status` and stamps the time. All status changes go
+// through here (REST, sockets, admin) so pickedUpAt / deliveredAt can never
+// be missed by one of them.
 orderSchema.methods.pushStatus = function (status, note) {
+  const now = new Date();
   this.status = status;
-  this.statusHistory.push({ status, note, changedAt: new Date() });
+  this.statusHistory.push({ status, note, changedAt: now });
+
+  if (!this.get(`statusTimestamps.${status}`)) this.set(`statusTimestamps.${status}`, now);
+
+  if (status === "picked_up" && !this.pickedUpAt) this.pickedUpAt = now;
+  if (status === "delivered") {
+    this.deliveredAt = this.deliveredAt || now;
+    if (this.pickedUpAt) {
+      this.deliveryMinutes = Math.round(((this.deliveredAt - this.pickedUpAt) / 60000) * 10) / 10;
+    }
+  }
 };
 
 module.exports = mongoose.model("Order", orderSchema);

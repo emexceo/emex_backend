@@ -8,7 +8,7 @@ const {
   resolveAccount,
   createTransferRecipient,
   initiateTransfer,
-} = require("../services/korapayService");
+} = require("../services/paystackService");
 const { getWalletSummary, MIN_WITHDRAWAL } = require("../services/walletService");
 
 const naira = (n) => `₦${Number(n).toLocaleString("en-NG")}`;

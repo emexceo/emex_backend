@@ -1,33 +1,41 @@
-/**
- * IMPORTANT: These are placeholder formulas. I don't have the contents of
- * your frontend's src/lib/fee.js (only that Checkout.jsx imported
- * calculateDeliveryFee/calculateServiceFee from it), so port the *exact*
- * rules from that file in here rather than trusting these numbers.
- * The frontend version should then just call this endpoint instead of
- * computing fees itself, so there's only one source of truth.
- */
+const cfg = require("../config/business");
 
-const BASE_DELIVERY_FEE = 500; // NGN, flat component
-const PER_KM_RATE = 100; // NGN per km beyond the base
-const MIN_DELIVERY_FEE = 500;
+// Customer order fees. These mirror the rules in the client's src/lib/fee.js
+// (which only shows an estimate); this file is what is actually charged.
+const BASE_DELIVERY_FEE = 400; // flat starting fee for any delivery
+const PER_KM_RATE = 120; // per km beyond the free radius
+const FREE_RADIUS_KM = 1;
 const MAX_DELIVERY_FEE = 3000;
 
-const SERVICE_FEE_RATE = 0.10; // 5% of items subtotal
-const MIN_SERVICE_FEE = 200;
-const MAX_SERVICE_FEE = 1500;
+const BASE_SERVICE_FEE = 100;
+const PER_ITEM_FEE = 20;
+const SERVICE_FEE_RATE = 0.01;
+const MAX_SERVICE_FEE = 800;
 
 function calculateDeliveryFee({ orderType, distanceKm }) {
-  if (orderType !== "delivery" || distanceKm == null) return 0;
-
-  const raw = BASE_DELIVERY_FEE + distanceKm * PER_KM_RATE;
-  const clamped = Math.min(Math.max(raw, MIN_DELIVERY_FEE), MAX_DELIVERY_FEE);
-  return Math.round(clamped);
+  if (orderType === "pickup") return 0;
+  if (distanceKm == null) return BASE_DELIVERY_FEE;
+  const billableKm = Math.max(0, distanceKm - FREE_RADIUS_KM);
+  return Math.min(Math.round(BASE_DELIVERY_FEE + billableKm * PER_KM_RATE), MAX_DELIVERY_FEE);
 }
 
-function calculateServiceFee({ itemsTotal }) {
-  const raw = itemsTotal * SERVICE_FEE_RATE;
-  const clamped = Math.min(Math.max(raw, MIN_SERVICE_FEE), MAX_SERVICE_FEE);
-  return Math.round(clamped);
+function calculateServiceFee({ itemsTotal, itemCount = 0 }) {
+  const fee = BASE_SERVICE_FEE + itemCount * PER_ITEM_FEE + itemsTotal * SERVICE_FEE_RATE;
+  return Math.min(Math.round(fee), MAX_SERVICE_FEE);
 }
 
-module.exports = { calculateDeliveryFee, calculateServiceFee };
+// Fee a client pays to send a waybill through a rider.
+function calculateWaybillFee({ distanceKm, size = "small" }) {
+  const km = Number.isFinite(distanceKm) ? Math.max(0, distanceKm) : 0;
+  const billableKm = Math.max(0, km - cfg.WAYBILL_FREE_KM);
+  const surcharge = cfg.WAYBILL_SIZE_SURCHARGE[size] ?? 0;
+  const fee = cfg.WAYBILL_BASE_FEE + billableKm * cfg.WAYBILL_PER_KM + surcharge;
+  return Math.min(Math.round(fee), cfg.WAYBILL_MAX_FEE);
+}
+
+// What the rider keeps from a fee (the rest is the platform's).
+function riderEarning(fee) {
+  return Math.round(Math.max(0, fee) * cfg.RIDER_SHARE * 100) / 100;
+}
+
+module.exports = { calculateDeliveryFee, calculateServiceFee, calculateWaybillFee, riderEarning };

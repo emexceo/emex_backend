@@ -1,31 +1,37 @@
-const express = require('express');
+const express = require("express");
 const router = express.Router();
- 
-const { protect, authorize } = require('../middleware/auth'); 
- 
+
+const { protect, authorize } = require("../middleware/auth");
+const limits = require("../middleware/rateLimit");
 const {
   getMyRiderProfile,
   setAvailability,
+  updatePage,
   getRiderDashboard,
   getActiveOrders,
   advanceOrderStatus,
+  getMyWaybills,
+  advanceWaybillStatus,
   requestPayout,
-} = require('../controllers/riderController'); // all seven should live together once riderController.additions.js is merged in
- 
-// Every route here operates on the logged-in rider's own profile — no :id
-// params on the top-level resource, so there's no ordering conflict the
-// way /api/vendors/:id vs /api/vendors/me had. Kept static-first anyway
-// for consistency with the rest of the app. The one :id param (order id
-// inside .../orders/:id/status) is nested under 'me', not a sibling of a
-// '/:id' rider route, so it can't be shadowed the same way.
-router.get('/me', protect, authorize('rider'), getMyRiderProfile);
-router.get('/me/dashboard', protect, authorize('rider'), getRiderDashboard);
-router.get('/me/orders/active', protect, authorize('rider'), getActiveOrders);
- 
-router.patch('/me/availability', protect, authorize('rider'), setAvailability);
-router.patch('/me/orders/:id/status', protect, authorize('rider'), advanceOrderStatus);
- 
-router.post('/me/payouts', protect, authorize('rider'), requestPayout);
- 
+  getMyPayouts,
+} = require("../controllers/riderController");
+
+// Every route here operates on the logged-in rider's own profile.
+router.use(protect, authorize("rider"));
+
+router.get("/me", getMyRiderProfile);
+router.get("/me/dashboard", getRiderDashboard);
+router.get("/me/orders/active", getActiveOrders);
+
+router.patch("/me/availability", setAvailability);
+router.patch("/me/page", updatePage);
+router.patch("/me/orders/:id/status", advanceOrderStatus);
+
+// Channel 2: waybills clients send from the rider's public page
+router.get("/me/waybills", getMyWaybills);
+router.patch("/me/waybills/:waybillId/status", advanceWaybillStatus);
+
+router.get("/me/payouts", getMyPayouts);
+router.post("/me/payouts", limits.money, requestPayout);
+
 module.exports = router;
- 

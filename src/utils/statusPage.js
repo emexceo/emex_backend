@@ -9,7 +9,7 @@ const BRAND = {
   orangeLight: '#FF9757',
 };
 
-const CLIENT_URL = "https://ember-client-khew.vercel.app";
+const CLIENT_URL = (process.env.CLIENT_URL || "https://ember-client-khew.vercel.app").replace(/\/$/, "");
 
 const button = (url, label) => `
   <a href="${url}"

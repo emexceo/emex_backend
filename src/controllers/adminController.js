@@ -5,6 +5,10 @@ const Order = require('../models/Order');
 const Withdrawal = require('../models/Withdrawal');
 const Transaction = require('../models/Transaction');
 const User = require('../models/User');
+const Payout = require('../models/Payout');
+const Waybill = require('../models/Waybill');
+const { settlePayout } = require('../services/payouts');
+const { broadcastOrder, emitTo } = require('../services/orderEvents');
 
 // Adjust if your User model marks customers differently (e.g. no role field).
 const CUSTOMER = { role: 'customer' };
@@ -117,6 +121,11 @@ exports.assignRider = asyncHandler(async (req, res) => {
       order.pushStatus('ready_for_pickup', 'Rider unassigned by admin');
     }
     await order.save();
+    await broadcastOrder(order);
+    // Tell the riders' pages to refresh their queues (the rider's page just refetches).
+    for (const id of [nextId, prevId]) {
+      if (id) emitTo(`rider:${id}`, 'order:assigned', { orderId: order._id });
+    }
   }
 
   send(res, { _id: order._id, rider: order.rider, status: order.status });
@@ -139,6 +148,11 @@ exports.getRiders = asyncHandler(async (req, res) => {
     vehicleType: r.vehicleType,
     status: r.isApproved ? 'approved' : 'pending',
     activeOrders: active.get(String(r._id)) || 0,
+    rating: r.rating,
+    deliveries: r.numDeliveries,
+    avgDeliveryMinutes: r.avgDeliveryMinutes,
+    revenue: r.revenue,
+    balance: r.balance,
   })));
 });
 
@@ -154,24 +168,59 @@ exports.approveRider = asyncHandler(async (req, res) => {
 });
 
 // GET /api/admin/withdrawals
+// Vendor withdrawals plus rider payouts and referral withdrawals, in one list.
+// Full bank details: this list is only served to superadmin/finance, who need
+// the whole account number and name to make the transfer.
+const bankDetails = (b) => ({
+  bankName: b?.bankName || '',
+  accountNumber: b?.accountNumber || '',
+  accountName: b?.accountName || '',
+});
+
 exports.getWithdrawals = asyncHandler(async (req, res) => {
-  const list = await Withdrawal.find().populate('vendor', 'businessName').sort('-createdAt').limit(200);
-  send(res, list.map((w) => ({
-    _id: w._id,
-    reference: w.reference,
-    vendorName: w.vendor?.businessName,
-    amount: w.amount,
-    bankLabel: w.bank?.bankName
-      ? `${w.bank.bankName} ••${String(w.bank.accountNumber || '').slice(-4)}`
-      : '',
-    status: w.status,
-    paymentReference: w.paymentReference || '',
-  })));
+  const [vendorList, payouts] = await Promise.all([
+    Withdrawal.find().populate('vendor', 'businessName').sort('-createdAt').limit(200).lean(),
+    Payout.find()
+      .populate({ path: 'rider', populate: { path: 'user', select: 'name fullName' } })
+      .populate('user', 'name fullName')
+      .sort('-createdAt')
+      .limit(200)
+      .lean(),
+  ]);
+
+  const rows = [
+    ...vendorList.map((w) => ({
+      _id: w._id,
+      reference: w.reference,
+      vendorName: w.vendor?.businessName,
+      kind: 'vendor',
+      amount: w.amount,
+      bank: bankDetails(w.bank),
+      status: w.status,
+      paymentReference: w.paymentReference || '',
+      createdAt: w.createdAt,
+    })),
+    ...payouts.map((p) => ({
+      _id: p._id,
+      reference: p.reference,
+      // The dashboard column is "vendorName"; riders and customers show up there with a label.
+      vendorName: `${personName(p.kind === 'rider' ? p.rider?.user : p.user) || 'Unknown'} (${p.kind === 'rider' ? 'rider' : 'referral'})`,
+      kind: p.kind,
+      amount: p.amount,
+      bank: bankDetails(p.bank),
+      status: p.status,
+      paymentReference: p.paymentReference || '',
+      createdAt: p.createdAt,
+    })),
+  ].sort((x, y) => new Date(y.createdAt) - new Date(x.createdAt));
+
+  send(res, rows.slice(0, 300));
 });
 
 // PATCH /api/admin/withdrawals/:id   body: { status, paymentReference }
 // Completed and failed withdrawals are final: completed means money has left,
-// failed means it has already gone back to the vendor's wallet.
+// failed means it has already gone back to the vendor's wallet (or the
+// rider's balance / the customer's points).
 exports.updateWithdrawal = asyncHandler(async (req, res) => {
   const { status, paymentReference = '' } = req.body;
   const ref = String(paymentReference).trim();
@@ -179,6 +228,30 @@ exports.updateWithdrawal = asyncHandler(async (req, res) => {
   if (!WITHDRAWAL_STATUSES.includes(status)) fail(res, 400, 'Invalid status');
   if (status === 'completed' && !ref) {
     fail(res, 400, 'A payment reference is required to mark a withdrawal as completed');
+  }
+
+  // Rider payouts and referral withdrawals live in the Payout collection.
+  const payout = await Payout.findById(req.params.id);
+  if (payout) {
+    if (['completed', 'failed'].includes(payout.status)) {
+      fail(res, 409, 'This withdrawal is already completed or failed and can no longer be changed');
+    }
+    if (['completed', 'failed'].includes(status)) {
+      const done = await settlePayout(payout, status, {
+        reason: status === 'failed' ? 'Marked as failed by admin' : undefined,
+        paymentReference: ref || undefined,
+        processedBy: req.user._id,
+        manual: true,
+      });
+      if (!done) fail(res, 409, 'This withdrawal is already completed or failed and can no longer be changed');
+      return send(res, { _id: done._id, status: done.status, paymentReference: done.paymentReference });
+    }
+    payout.status = status;
+    payout.open = true;
+    payout.processedBy = req.user._id;
+    if (ref) payout.paymentReference = ref;
+    await payout.save();
+    return send(res, { _id: payout._id, status: payout.status, paymentReference: payout.paymentReference });
   }
 
   const set = { status, inFlight: IN_FLIGHT.includes(status), processedBy: req.user._id };
@@ -210,13 +283,44 @@ exports.updateWithdrawal = asyncHandler(async (req, res) => {
   send(res, { _id: w._id, status: w.status, paymentReference: w.paymentReference });
 });
 
+// GET /api/admin/waybills
+exports.getWaybills = asyncHandler(async (req, res) => {
+  const list = await Waybill.find({ status: { $ne: 'awaiting_payment' } })
+    .populate({ path: 'rider', populate: { path: 'user', select: 'name fullName' } })
+    .sort('-createdAt')
+    .limit(200)
+    .lean();
+  send(res, list.map((w) => ({
+    _id: w._id,
+    waybillId: w.waybillId,
+    senderName: w.sender?.name,
+    riderName: personName(w.rider?.user),
+    fee: w.fee,
+    status: w.status,
+    refundDue: !!w.refundDue && !w.refunded,
+    paymentReference: w.payment?.reference,
+    createdAt: w.createdAt,
+  })));
+});
+
+// PATCH /api/admin/waybills/:id/refunded   (finance marks a cancelled waybill as refunded via Paystack)
+exports.markWaybillRefunded = asyncHandler(async (req, res) => {
+  const w = await Waybill.findOneAndUpdate(
+    { _id: req.params.id, refundDue: true, refunded: false },
+    { $set: { refunded: true } },
+    { new: true },
+  );
+  if (!w) fail(res, 404, 'No waybill is waiting for a refund with that id');
+  send(res, { _id: w._id, refunded: true });
+});
+
 // GET /api/admin/transactions
 exports.getTransactions = asyncHandler(async (req, res) => {
-  const list = await Transaction.find().sort('-createdAt').limit(200);
+  const list = await Transaction.find().sort('-createdAt').limit(200).lean();
   send(res, list.map((t) => ({
     _id: t._id,
     type: t.type,
-    party: t.party || t.description,
+    party: t.vendorName || t.description,
     amount: t.amount,
     createdAt: t.createdAt,
     reference: t.reference,

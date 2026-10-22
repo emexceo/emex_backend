@@ -10,6 +10,11 @@ const BRAND = {
   gold: "#F2C879",
 };
 
+// User-supplied text (names) must never be able to inject markup into an email.
+const esc = (value) =>
+  String(value ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+const first = (name) => esc(String(name || "").trim().split(" ")[0] || "there");
+
 const wrapper = (content) => `
 <!DOCTYPE html>
 <html lang="en">
@@ -89,7 +94,7 @@ const fallbackLink = (url) => `
 const verificationEmail = ({ name, verifyUrl }) =>
   wrapper(`
     <h1 style="margin:0 0 4px 0; font-family: Georgia, 'Fraunces', serif; font-size: 20px; color:${BRAND.text};">
-      Welcome to Emexstores, ${name.split(" ")[0]} 👋
+      Welcome to Emexstores, ${first(name)} 👋
     </h1>
     <p style="margin: 12px 0 0 0; font-size: 14px; line-height: 1.6; color:${BRAND.textMuted};">
       You're one step away from ordering from your favourite spots. Please confirm this is your email address to activate your account.
@@ -108,10 +113,10 @@ const verificationEmail = ({ name, verifyUrl }) =>
 const vendorVerificationEmail = ({ name, businessName, verifyUrl }) =>
   wrapper(`
     <h1 style="margin:0 0 4px 0; font-family: Georgia, 'Fraunces', serif; font-size: 20px; color:${BRAND.text};">
-      Let's get ${businessName} listed 🏪
+      Let's get ${esc(businessName)} listed 🏪
     </h1>
     <p style="margin: 12px 0 0 0; font-size: 14px; line-height: 1.6; color:${BRAND.textMuted};">
-      Hi ${name.split(" ")[0]}, thanks for choosing Emexstores to grow your business. Verify your email
+      Hi ${first(name)}, thanks for choosing Emexstores to grow your business. Verify your email
       to unlock your vendor dashboard, where you'll set up your menu, manage incoming orders, and
       track your earnings.
     </p>
@@ -130,7 +135,7 @@ const vendorVerificationEmail = ({ name, businessName, verifyUrl }) =>
 const riderVerificationEmail = ({ name, verifyUrl }) =>
   wrapper(`
     <h1 style="margin:0 0 4px 0; font-family: Georgia, 'Fraunces', serif; font-size: 20px; color:${BRAND.text};">
-      Ready to start earning, ${name.split(" ")[0]}? 🏍️
+      Ready to start earning, ${first(name)}? 🏍️
     </h1>
     <p style="margin: 12px 0 0 0; font-size: 14px; line-height: 1.6; color:${BRAND.textMuted};">
       You're almost set to start delivering with Emexstores. Verify your email to activate your rider
