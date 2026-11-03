@@ -4,6 +4,7 @@ const Vendor = require("../models/Vendor");
 const Order = require("../models/Order");
 const Review = require("../models/Review");
 const { COMPLETED_FILTER } = require("../services/orderRepo");
+const analyticsCache = require("../services/cache");
 
 const MAX_PAGE_SIZE = 30;
 
@@ -218,6 +219,7 @@ const upsertReview = asyncHandler(async (req, res) => {
     { $set: { rating, comment, order: eligibility.orderId } },
   );
   const summary = await refreshVendorRating(vendor._id);
+  analyticsCache.invalidateVendor(vendor._id); // the vendor's rating card should show this right away
 
   res.json({
     success: true,

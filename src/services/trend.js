@@ -59,16 +59,21 @@ function getTrend(current, previous) {
  * `changeType` makes explicit whether `change` is a percentage or an absolute delta,
  * so the frontend never has to guess (see rating vs revenue in objective #8).
  */
-function buildStatField({ label, value, previous, unit, changeType = "percentage" }) {
+function buildStatField({ label, value, previous, unit, changeType = "percentage", lowerIsBetter = false }) {
   const change =
     changeType === "percentage" ? pctChange(value, previous) : absoluteChange(value, previous);
 
   return {
     label,
     total: value,
+    // The comparison period's figure, so the UI can say "vs ₦40,000 last week".
+    previous: typeof previous === "number" ? previous : null,
     change,
     changeType,
     trend: getTrend(value, previous),
+    // For metrics where going down is the good news (cancellations, waiting
+    // times), so the UI can colour a fall green instead of red.
+    ...(lowerIsBetter ? { lowerIsBetter: true } : {}),
     ...(unit ? { unit } : {}),
   };
 }

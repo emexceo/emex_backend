@@ -4,52 +4,26 @@
  * Produces `bucketCount + 1` Date boundaries for MongoDB's `$bucket` stage:
  * bucket i covers the half-open range [boundaries[i], boundaries[i+1]).
  *
- * This replaces a naive equal-interval split (`(end-start)/bucketCount`),
- * which has two real problems worth calling out:
+ * Buckets are aligned to real calendar units in business time (Lagos):
+ *   - 'hour' -> clock hours (fixed 3,600,000ms steps; no DST ambiguity)
+ *   - 'day'  -> Lagos calendar days, each starting at 00:00 Lagos time
  *
- * 1. DRIFT: splitting a 7-day window into 7 equal slices only produces
- *    midnight-aligned days if `end - start` is exactly divisible and free
- *    of calendar irregularities. In practice `end` is `new Date()` (an
- *    arbitrary time-of-day), so equal-interval boundaries land on things
- *    like "2026-08-15T13:42:07.311Z" — a chart bucket that's supposed to
- *    represent "Saturday" instead straddles two calendar days. Over a
- *    month (30 buckets) this drift compounds and buckets stop lining up
- *    with what a human would call "that day".
+ * Why not just split `end - start` into equal slices: `end` is "now" (an
+ * arbitrary time of day), so equal slices drift off midnight and a bar that is
+ * supposed to be "Saturday" would straddle two days. Stepping forward from the
+ * aligned start keeps every bar equal to one real day (or hour).
  *
- * 2. UNIT-BLINDNESS: equal-interval math has no concept of "hour" vs "day" —
- *    it just divides a duration. That silently breaks the moment bucketCount
- *    doesn't evenly divide the window (e.g. `daily` timeframe requesting 24
- *    hourly buckets over a window that isn't exactly 24h due to how `start`
- *    was computed elsewhere), and it can't be reasoned about independently
- *    of whatever `getPeriodRange` happens to produce.
- *
- * This implementation instead steps forward from `start` in real calendar
- * units:
- *   - 'hour'  -> fixed 3,600,000ms increments (hours have no DST ambiguity
- *                for stored UTC instants, so simple arithmetic is correct
- *                and cheap).
- *   - 'day'   -> UTC calendar-day increments via `setUTCDate`, so each
- *                boundary lands on 00:00:00.000 UTC of a real calendar day
- *                rather than an arbitrary 24h-multiple offset from `start`'s
- *                time-of-day. This matters because Order.createdAt is stored
- *                as a UTC instant and "day" buckets should mean "that UTC
- *                calendar day", not "24 hours after start".
- *
- * The LAST boundary is always clamped to exactly `end` (not `start + N units`),
- * so the final bucket never silently extends past the period the caller
- * asked for, even if `bucketCount` units doesn't land exactly on `end`.
+ * The LAST boundary is the period end (now), so the final bucket is the
+ * current, still-running hour/day and never extends past what the caller asked
+ * for. `$bucket` needs strictly increasing boundaries, so if `end` lands
+ * exactly on the last bucket's start the closing edge is nudged 1ms later.
  */
 
-const MS_PER_HOUR = 60 * 60 * 1000;
+const { HOUR_MS, DAY_MS, startOfBusinessDay, startOfHour } = require("../services/period");
 
 const STEP_STRATEGIES = {
-  hour: (date, steps) => new Date(date.getTime() + steps * MS_PER_HOUR),
-  day: (date, steps) => {
-    const next = new Date(date);
-    next.setUTCHours(0, 0, 0, 0);
-    next.setUTCDate(next.getUTCDate() + steps);
-    return next;
-  },
+  hour: { align: startOfHour, size: HOUR_MS },
+  day: { align: startOfBusinessDay, size: DAY_MS },
 };
 
 function buildBucketBoundaries(start, end, bucketUnit, bucketCount) {
@@ -62,19 +36,19 @@ function buildBucketBoundaries(start, end, bucketUnit, bucketCount) {
   if (!Number.isInteger(bucketCount) || bucketCount < 1) {
     throw new Error(`buildBucketBoundaries: bucketCount must be a positive integer (got ${bucketCount})`);
   }
-  const step = STEP_STRATEGIES[bucketUnit];
-  if (!step) {
+  const strategy = STEP_STRATEGIES[bucketUnit];
+  if (!strategy) {
     throw new Error(`buildBucketBoundaries: unsupported bucketUnit "${bucketUnit}" (expected "hour" or "day")`);
   }
 
+  const first = strategy.align(start).getTime();
   const boundaries = [];
   for (let i = 0; i < bucketCount; i++) {
-    boundaries.push(step(start, i));
+    boundaries.push(new Date(first + i * strategy.size));
   }
-  // Clamp the final boundary to the real period end, rather than
-  // `start + bucketCount units`, which may drift past or short of `end`
-  // depending on how the caller computed the period.
-  boundaries.push(new Date(end));
+
+  const lastStart = boundaries[boundaries.length - 1].getTime();
+  boundaries.push(new Date(Math.max(end.getTime(), lastStart + 1)));
 
   return boundaries;
 }

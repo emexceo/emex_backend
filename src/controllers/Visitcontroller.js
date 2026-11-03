@@ -8,14 +8,9 @@ const BOT_PATTERN =
 const VISITOR_ID_PATTERN = /^[A-Za-z0-9_-]{8,64}$/;
 
 // Visits are bucketed by calendar day in Lagos time (UTC+1, no daylight
-// saving), so "today" on the dashboard matches the vendor's day.
-const BUSINESS_TZ_OFFSET_MS = 60 * 60 * 1000;
-
-function businessDay(date) {
-  return new Date(date.getTime() + BUSINESS_TZ_OFFSET_MS)
-    .toISOString()
-    .slice(0, 10);
-}
+// saving), so "today" on the dashboard matches the vendor's day. The offset
+// lives in services/period.js so analytics and tracking always agree.
+const { businessDayKey: businessDay } = require("../services/period");
 
 // The page is public, but if the visitor happens to be logged in we can tell
 // when it's the vendor looking at their own store and not count that.

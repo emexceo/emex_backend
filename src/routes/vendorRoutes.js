@@ -12,7 +12,13 @@ const {
   uploadVendorCoverImage,
   approveVendor,
   getVendorAnalyticsHandler,
+  getVendorOrderHistoryHandler,
+  getVendorWalletHistoryHandler,
+  exportVendorOrdersHandler,
+  getAIStatusHandler,
+  aiChatHandler,
 } = require("../controllers/vendorController");
+const limits = require("../middleware/rateLimit");
 const { protect, authorize } = require("../middleware/auth");
 const {
   getBanks,
@@ -54,6 +60,13 @@ router.get(
   authorize("vendor"),
   getVendorAnalyticsHandler,
 );
+router.get("/me/analytics/orders", protect, authorize("vendor"), getVendorOrderHistoryHandler);
+router.get("/me/analytics/export", protect, authorize("vendor"), limits.exportData, exportVendorOrdersHandler);
+router.get("/me/wallet/transactions", protect, authorize("vendor"), getVendorWalletHistoryHandler);
+
+// AI business assistant
+router.get("/me/ai/status", protect, authorize("vendor"), getAIStatusHandler);
+router.post("/me/ai/chat", protect, authorize("vendor"), limits.aiChat, aiChatHandler);
 
 //Vendor's customer visit tracking
 router.post("/:id/visit", trackVisit);

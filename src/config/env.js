@@ -3,7 +3,7 @@
 function checkEnv() {
   const production = process.env.NODE_ENV === "production";
   const required = ["MONGO_URI", "JWT_SECRET"];
-  const needed = ["PAYSTACK_SECRET_KEY", "CLIENT_URLS", "BACKEND_URL", "CLIENT_URL", "RESEND_EMAIL_KEY", "EMAIL_FROM"];
+  const needed = ["PAYSTACK_SECRET_KEY", "CLIENT_URLS", "BACKEND_URL", "CLIENT_URL", "RESEND_EMAIL_KEY", "EMAIL_FROM", "ANTHROPIC_API_KEY"];
 
   const missing = required.filter((k) => !process.env[k]);
   if (missing.length) throw new Error(`Missing required environment variables: ${missing.join(", ")}`);

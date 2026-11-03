@@ -3,7 +3,14 @@ const Vendor = require("../models/Vendor");
 const { uploadBuffer } = require("../utils/cloudinary");
 const { geocodeAddress } = require("../utils/geocode");
 const { isValidTimeframe } = require("../services/period");
-const { getVendorAnalytics } = require("../services/analystics");
+const {
+  getVendorAnalytics,
+  getVendorOrderHistory,
+  getVendorWalletHistory,
+  exportVendorOrdersCsv,
+} = require("../services/analystics");
+const { askAssistant, getAssistantStatus, AIError } = require("../services/vendorAI");
+const analyticsCache = require("../services/cache");
 
 // @desc   Get vendors near a location, optionally filtered by type, sorted
 //         by distance (default) or by a recommendation score.
@@ -223,6 +230,7 @@ const updateMyVendorProfile = asyncHandler(async (req, res) => {
   }
 
   await vendor.save();
+  analyticsCache.invalidateVendor(vendor._id);
 
   res.json({ success: true, data: vendor });
 });
@@ -254,6 +262,7 @@ const toggleOpenStatus = asyncHandler(async (req, res) => {
   vendor.isOpen =
     req.body.isOpen !== undefined ? req.body.isOpen : !vendor.isOpen;
   await vendor.save();
+  analyticsCache.invalidateVendor(vendor._id);
   res.json({ success: true, data: { isOpen: vendor.isOpen } });
 });
 
@@ -301,45 +310,151 @@ const uploadVendorCoverImage = asyncHandler(async (req, res) => {
   res.json({ success: true, data: { coverImageUrl: vendor.coverImageUrl } });
 });
 
+// Resolves the logged-in vendor's id. The vendor is ALWAYS derived from
+// `req.user._id`: it is never read from req.query/req.params/req.body, so there
+// is no code path that lets a caller pass someone else's vendorId.
+async function requireOwnVendorId(req, res) {
+  const vendorDoc = await Vendor.findOne({ owner: req.user._id }).select("_id").lean();
+  if (!vendorDoc) {
+    res.status(404).json({ success: false, message: "Vendor profile not found." });
+    return null;
+  }
+  return vendorDoc._id;
+}
+
+const parsePage = (value) => Math.max(1, Math.min(parseInt(value, 10) || 1, 1000));
+const parseLimit = (value, fallback = 15, max = 50) => Math.max(1, Math.min(parseInt(value, 10) || fallback, max));
+
+function sendAnalyticsError(res, label, req, err) {
+  // Structured internal log — includes context needed to debug, never sent to the client.
+  console.error(`${label} failed`, { userId: req.user?._id, query: req.query, error: err });
+  return res.status(500).json({ success: false, message: "Could not load your analytics. Please try again." });
+}
+
 /**
- * GET /vendor/analytics
+ * GET /vendors/me/analytics?timeframe=daily|weekly|monthly
  *
  * Security (objective #18):
- *  - vendorId is ALWAYS derived from `req.user._id` via the Vendor lookup.
- *    It is never read from req.query/req.params/req.body. There is no code
- *    path here that lets a caller pass someone else's vendorId.
+ *  - vendorId comes from the login (see requireOwnVendorId).
  *  - `timeframe` is validated against a strict allow-list before it ever
  *    reaches date-math or a query; invalid values fall back to a safe
- *    default rather than being rejected with details that could aid probing,
- *    matching the original behavior.
+ *    default rather than being rejected with details that could aid probing.
  */
 async function getVendorAnalyticsHandler(req, res) {
   try {
-    const vendorDoc = await Vendor.findOne({ owner: req.user._id }).select("_id").lean();
- 
-    if (!vendorDoc) {
-      return res.status(404).json({ message: "Vendor profile not found." });
-    }
- 
-    const requestedTimeframe = req.query.timeframe;
-    const timeframe = isValidTimeframe(requestedTimeframe) ? requestedTimeframe : "weekly";
- 
-    const analytics = await getVendorAnalytics(vendorDoc._id, timeframe);
- 
-    return res.json(analytics);
+    const vendorId = await requireOwnVendorId(req, res);
+    if (!vendorId) return;
+
+    const timeframe = isValidTimeframe(req.query.timeframe) ? req.query.timeframe : "weekly";
+    const analytics = await getVendorAnalytics(vendorId, timeframe);
+
+    // Per-vendor, always-changing numbers: never let a browser or proxy reuse them.
+    res.set("Cache-Control", "no-store");
+    return res.json({ success: true, ...analytics });
   } catch (err) {
-    // Structured internal log — includes context needed to debug, never sent to the client.
-    console.error("getVendorAnalytics failed", {
-      userId: req.user?._id,
-      timeframe: req.query?.timeframe,
-      error: err,
+    return sendAnalyticsError(res, "getVendorAnalytics", req, err);
+  }
+}
+
+/** GET /vendors/me/analytics/orders?timeframe=all|daily|weekly|monthly&status=all|completed|active|cancelled|<status>&page=1&limit=15 */
+async function getVendorOrderHistoryHandler(req, res) {
+  try {
+    const vendorId = await requireOwnVendorId(req, res);
+    if (!vendorId) return;
+
+    const history = await getVendorOrderHistory(vendorId, {
+      timeframe: String(req.query.timeframe || "all"),
+      status: String(req.query.status || "all"),
+      page: parsePage(req.query.page),
+      limit: parseLimit(req.query.limit),
     });
- 
-    // If this project already has centralized error middleware, prefer:
-    //   return next(err);
-    // and let that middleware own the public-facing shape. Shown standalone
-    // here since the original code handled errors locally in the controller.
-    return res.status(500).json({ message: "Could not load analytics." });
+    res.set("Cache-Control", "no-store");
+    return res.json({ success: true, data: history });
+  } catch (err) {
+    return sendAnalyticsError(res, "getVendorOrderHistory", req, err);
+  }
+}
+
+/** GET /vendors/me/wallet/transactions?type=all|order_payment|withdrawal&page=1&limit=15 */
+async function getVendorWalletHistoryHandler(req, res) {
+  try {
+    const vendorId = await requireOwnVendorId(req, res);
+    if (!vendorId) return;
+
+    const type = ["order_payment", "withdrawal"].includes(req.query.type) ? req.query.type : "all";
+    const history = await getVendorWalletHistory(vendorId, {
+      type,
+      page: parsePage(req.query.page),
+      limit: parseLimit(req.query.limit),
+    });
+    res.set("Cache-Control", "no-store");
+    return res.json({ success: true, data: history });
+  } catch (err) {
+    return sendAnalyticsError(res, "getVendorWalletHistory", req, err);
+  }
+}
+
+/** GET /vendors/me/analytics/export?timeframe=all|daily|weekly|monthly&status=all|... — a CSV download. */
+async function exportVendorOrdersHandler(req, res) {
+  try {
+    const vendorId = await requireOwnVendorId(req, res);
+    if (!vendorId) return;
+
+    const timeframe = String(req.query.timeframe || "weekly");
+    const { csv, count, truncated } = await exportVendorOrdersCsv(vendorId, {
+      timeframe,
+      status: String(req.query.status || "all"),
+    });
+
+    const day = new Date().toISOString().slice(0, 10);
+    res.set({
+      "Content-Type": "text/csv; charset=utf-8",
+      "Content-Disposition": `attachment; filename="ember-orders-${timeframe.replace(/[^a-z]/g, "") || "all"}-${day}.csv"`,
+      "Cache-Control": "no-store",
+      "Access-Control-Expose-Headers": "Content-Disposition, X-Export-Count, X-Export-Truncated",
+      "X-Export-Count": String(count),
+      "X-Export-Truncated": String(truncated),
+    });
+    return res.send(csv);
+  } catch (err) {
+    return sendAnalyticsError(res, "exportVendorOrders", req, err);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// AI business assistant
+// ---------------------------------------------------------------------------
+
+/** GET /vendors/me/ai/status — is the assistant on, and what is worth asking right now. */
+async function getAIStatusHandler(req, res) {
+  try {
+    const vendorId = await requireOwnVendorId(req, res);
+    if (!vendorId) return;
+    res.set("Cache-Control", "no-store");
+    return res.json({ success: true, data: await getAssistantStatus(vendorId) });
+  } catch (err) {
+    return sendAnalyticsError(res, "getAIStatus", req, err);
+  }
+}
+
+/**
+ * POST /vendors/me/ai/chat   body: { messages: [{ role: "user"|"assistant", content }] }
+ * The messages are the conversation so far, ending with the new question.
+ */
+async function aiChatHandler(req, res) {
+  try {
+    const vendorId = await requireOwnVendorId(req, res);
+    if (!vendorId) return;
+
+    const result = await askAssistant(vendorId, req.body?.messages);
+    res.set("Cache-Control", "no-store");
+    return res.json({ success: true, data: { reply: result.reply, stopReason: result.stopReason } });
+  } catch (err) {
+    if (err instanceof AIError) {
+      return res.status(err.statusCode).json({ success: false, message: err.message, code: err.code });
+    }
+    console.error("aiChat failed", { userId: req.user?._id, error: err });
+    return res.status(500).json({ success: false, message: "The assistant ran into a problem. Please try again." });
   }
 }
 
@@ -369,6 +484,11 @@ module.exports = {
   uploadVendorLogo,
   uploadVendorCoverImage,
   getVendorAnalyticsHandler,
+  getVendorOrderHistoryHandler,
+  getVendorWalletHistoryHandler,
+  exportVendorOrdersHandler,
+  getAIStatusHandler,
+  aiChatHandler,
   approveVendor,
 };
 

@@ -8,18 +8,27 @@ const MIN_WITHDRAWAL = Number(process.env.MIN_WITHDRAWAL_NGN) || 1000;
 // Withdrawals that still count against the vendor's money: requested, in
 // flight, held for manual payment, or paid out. Failed ones are released.
 const COUNTED_STATUSES = ["pending", "processing", "queued", "completed"];
+// Requested but not yet in the bank.
+const IN_TRANSIT_STATUSES = ["pending", "processing", "queued"];
 
-async function getCommittedWithdrawals(vendorId) {
-  const [row] = await Withdrawal.aggregate([
+async function getWithdrawalTotals(vendorId) {
+  const rows = await Withdrawal.aggregate([
     {
       $match: {
         vendor: new mongoose.Types.ObjectId(String(vendorId)),
         status: { $in: COUNTED_STATUSES },
       },
     },
-    { $group: { _id: null, total: { $sum: "$amount" } } },
+    { $group: { _id: "$status", total: { $sum: "$amount" } } },
   ]);
-  return row?.total ?? 0;
+  const byStatus = Object.fromEntries(rows.map((r) => [r._id, r.total]));
+  const inTransit = IN_TRANSIT_STATUSES.reduce((sum, s) => sum + (byStatus[s] ?? 0), 0);
+  const completed = byStatus.completed ?? 0;
+  return { committed: inTransit + completed, completed, inTransit };
+}
+
+async function getCommittedWithdrawals(vendorId) {
+  return (await getWithdrawalTotals(vendorId)).committed;
 }
 
 /**
@@ -34,20 +43,28 @@ async function getCommittedWithdrawals(vendorId) {
  *   available = earnings from finished orders - withdrawals
  *   pending   = earnings from paid orders still in progress
  *   balance   = available + pending
+ *
+ * Also reported, for the vendor's own bookkeeping:
+ *   totalEarned    - everything finished orders have ever earned online
+ *   totalWithdrawn - money that has reached their bank
+ *   inTransit      - withdrawals requested but not yet in the bank
  */
 async function getWalletSummary(vendorId) {
-  const [earnings, committed] = await Promise.all([
+  const [earnings, withdrawals] = await Promise.all([
     orderRepo.computeWalletEarnings(vendorId),
-    getCommittedWithdrawals(vendorId),
+    getWithdrawalTotals(vendorId),
   ]);
 
-  const available = Math.max(0, earnings.completed - committed);
+  const available = Math.max(0, earnings.completed - withdrawals.committed);
 
   return {
     balance: roundMoney(available + earnings.inProgress),
     pending: roundMoney(earnings.inProgress),
     available: roundMoney(available),
     minWithdrawal: MIN_WITHDRAWAL,
+    totalEarned: roundMoney(earnings.completed),
+    totalWithdrawn: roundMoney(withdrawals.completed),
+    inTransit: roundMoney(withdrawals.inTransit),
   };
 }
 
@@ -58,6 +75,25 @@ function describeWithdrawal(w) {
   return `Withdrawal to ${where}`;
 }
 
+const earningToTransaction = (o) => ({
+  id: o._id,
+  type: "order_payment",
+  amount: o.pricing?.itemsTotal ?? 0,
+  description: `Order #${String(o._id).slice(-4)}${o.customer?.name ? ` from ${o.customer.name}` : ""}`,
+  date: o.deliveredAt || o.updatedAt,
+});
+
+const withdrawalToTransaction = (w) => ({
+  id: w._id,
+  type: "withdrawal",
+  status: w.status,
+  amount: w.amount,
+  description: describeWithdrawal(w),
+  date: w.createdAt,
+});
+
+const newestFirst = (a, b) => new Date(b.date) - new Date(a.date);
+
 /** Wallet figures plus the 5 most recent movements (earnings and withdrawals). */
 async function getWalletView(vendorId) {
   const [summary, recentEarnings, recentWithdrawals] = await Promise.all([
@@ -66,27 +102,49 @@ async function getWalletView(vendorId) {
     Withdrawal.find({ vendor: vendorId }).sort({ createdAt: -1 }).limit(5).lean(),
   ]);
 
-  const transactions = [
-    ...recentEarnings.map((o) => ({
-      id: o._id,
-      type: "order_payment",
-      amount: o.pricing?.itemsTotal ?? 0,
-      description: `Order #${String(o._id).slice(-4)}${o.customer?.name ? ` from ${o.customer.name}` : ""}`,
-      date: o.deliveredAt || o.updatedAt,
-    })),
-    ...recentWithdrawals.map((w) => ({
-      id: w._id,
-      type: "withdrawal",
-      status: w.status,
-      amount: w.amount,
-      description: describeWithdrawal(w),
-      date: w.createdAt,
-    })),
-  ]
-    .sort((a, b) => new Date(b.date) - new Date(a.date))
+  const transactions = [...recentEarnings.map(earningToTransaction), ...recentWithdrawals.map(withdrawalToTransaction)]
+    .sort(newestFirst)
     .slice(0, 5);
 
   return { ...summary, transactions };
 }
 
-module.exports = { getWalletSummary, getWalletView, MIN_WITHDRAWAL };
+/**
+ * The full wallet history, one page at a time: earnings (finished, online-paid
+ * orders) and withdrawals merged newest first. To page correctly across two
+ * collections, the first `page * limit` rows of each are read and merged, so
+ * the page size and page count are capped.
+ */
+const MAX_WALLET_WINDOW = 500;
+
+async function getWalletTransactions(vendorId, { page = 1, limit = 15, type = "all" } = {}) {
+  const window = Math.min(page * limit, MAX_WALLET_WINDOW);
+  const wantEarnings = type === "all" || type === "order_payment";
+  const wantWithdrawals = type === "all" || type === "withdrawal";
+
+  const [earnings, withdrawals, earningCount, withdrawalCount] = await Promise.all([
+    wantEarnings ? orderRepo.findRecentEarnings(vendorId, window) : [],
+    wantWithdrawals ? Withdrawal.find({ vendor: vendorId }).sort({ createdAt: -1 }).limit(window).lean() : [],
+    wantEarnings ? orderRepo.countEarnings(vendorId) : 0,
+    wantWithdrawals ? Withdrawal.countDocuments({ vendor: vendorId }) : 0,
+  ]);
+
+  const merged = [...earnings.map(earningToTransaction), ...withdrawals.map(withdrawalToTransaction)].sort(newestFirst);
+  const total = earningCount + withdrawalCount;
+  const start = (page - 1) * limit;
+
+  return {
+    transactions: merged.slice(start, start + limit),
+    total,
+    page,
+    pages: Math.max(1, Math.ceil(Math.min(total, MAX_WALLET_WINDOW) / limit)),
+  };
+}
+
+module.exports = {
+  getWalletSummary,
+  getWalletView,
+  getWalletTransactions,
+  getCommittedWithdrawals,
+  MIN_WITHDRAWAL,
+};

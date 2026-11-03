@@ -1,6 +1,7 @@
 const asyncHandler = require("express-async-handler");
 const MenuItem = require("../models/MenuItem");
 const Vendor = require("../models/Vendor");
+const analyticsCache = require("../services/cache");
 
 // @desc   Get all menu items for a vendor (public)
 // @route  GET /api/menu/vendor/:vendorId
@@ -58,6 +59,7 @@ const createMenuItem = asyncHandler(async (req, res) => {
     optionGroups,
     tags,
   });
+  analyticsCache.invalidateVendor(vendor._id); // menu counts feed the analytics insights
 
   res.status(201).json({ success: true, data: item });
 });
@@ -91,6 +93,7 @@ const updateMenuItem = asyncHandler(async (req, res) => {
   });
 
   await item.save();
+  analyticsCache.invalidateVendor(vendor._id);
   res.json({ success: true, data: item });
 });
 
@@ -107,6 +110,7 @@ const deleteMenuItem = asyncHandler(async (req, res) => {
     res.status(404);
     throw new Error("Menu item not found");
   }
+  analyticsCache.invalidateVendor(vendor._id);
   res.json({ success: true, data: {} });
 });
 

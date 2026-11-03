@@ -1,7 +1,8 @@
 const rateLimit = require("express-rate-limit");
+const { ipKeyGenerator } = require("express-rate-limit");
 
 // Tests (and local load checks) can switch limiting off with DISABLE_RATE_LIMIT=true.
-const make = (windowMs, limit, message) =>
+const make = (windowMs, limit, message, keyGenerator) =>
   rateLimit({
     windowMs,
     limit,
@@ -9,7 +10,12 @@ const make = (windowMs, limit, message) =>
     legacyHeaders: false,
     skip: () => process.env.DISABLE_RATE_LIMIT === "true",
     message: { success: false, message },
+    ...(keyGenerator ? { keyGenerator } : {}),
   });
+
+// For routes behind login: count per account rather than per network, so
+// several vendors behind one office or phone network don't share a limit.
+const perUser = (req) => (req.user?._id ? `user:${req.user._id}` : ipKeyGenerator(req.ip));
 
 const MIN = 60 * 1000;
 const HOUR = 60 * MIN;
@@ -25,4 +31,7 @@ module.exports = {
   waybillQuote: make(10 * MIN, 40, "Too many price checks. Try again shortly."),
   waybillTrack: make(10 * MIN, 60, "Too many lookups. Try again shortly."),
   publicRead: make(MIN, 60, "Too many requests. Please slow down."),
+  // The assistant costs money per question, so it is limited per vendor.
+  aiChat: make(10 * MIN, 25, "You're asking questions very quickly. Please wait a few minutes and try again.", perUser),
+  exportData: make(10 * MIN, 10, "Too many exports. Please try again in a few minutes.", perUser),
 };
