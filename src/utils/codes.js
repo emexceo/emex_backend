@@ -22,6 +22,9 @@ const generateWaybillId = () => `WB-${randomCode(10)}`;
 /** Paystack reference for a waybill payment (letters, digits and dashes only). */
 const generateWaybillReference = () => `EMXWB-${crypto.randomBytes(12).toString("hex")}`;
 
+/** Booking code a customer shows at the store, e.g. "BK-7K3M9Q". */
+const generateBookingCode = () => `BK-${randomCode(6)}`;
+
 const normalizeCode = (value) =>
   String(value || "")
     .trim()
@@ -32,5 +35,6 @@ module.exports = {
   generateRiderCode,
   generateWaybillId,
   generateWaybillReference,
+  generateBookingCode,
   normalizeCode,
 };

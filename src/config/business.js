@@ -40,6 +40,9 @@ module.exports = {
   WAYBILL_FREE_KM: num("WAYBILL_FREE_KM", 1),
   WAYBILL_MAX_FEE: num("WAYBILL_MAX_FEE", 8000),
   WAYBILL_SIZE_SURCHARGE: { small: 0, medium: 300, large: 800 },
+  // A waybill sent without choosing a rider goes on the open board. If no rider
+  // claims it within this many minutes it is cancelled and flagged for refund.
+  WAYBILL_CLAIM_WINDOW_MINS: num("WAYBILL_CLAIM_WINDOW_MINS", 60) || 60,
 
   // --- Cash on delivery ----------------------------------------------------
   // The checkout only offers Paystack. COD stays off unless explicitly enabled.

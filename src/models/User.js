@@ -57,6 +57,10 @@ const userSchema = new mongoose.Schema(
       type: Date,
       select: false,
     },
+
+    // Forgot-password: only the SHA-256 hash of the emailed token is stored.
+    resetPasswordToken: { type: String, select: false },
+    resetPasswordExpire: { type: Date, select: false },
   },
   { timestamps: true },
 );
@@ -85,6 +89,15 @@ userSchema.methods.generateVerificationToken = function () {
   this.verificationTokenExpire = Date.now() + 24 * 60 * 60 * 1000; // 24h
 
   return rawToken; // this is what goes in the email link
+};
+
+const RESET_TOKEN_TTL_MS = 60 * 60 * 1000; // 1 hour
+
+userSchema.methods.generateResetToken = function () {
+  const rawToken = crypto.randomBytes(32).toString('hex');
+  this.resetPasswordToken = crypto.createHash('sha256').update(rawToken).digest('hex');
+  this.resetPasswordExpire = Date.now() + RESET_TOKEN_TTL_MS;
+  return rawToken; // goes in the email link; never stored
 };
 
 module.exports = mongoose.model("User", userSchema);

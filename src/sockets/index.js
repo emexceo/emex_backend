@@ -92,10 +92,16 @@ const initSockets = (io) => {
       Rider.findOne({ user: userId })
         .select("_id")
         .then((rider) => {
-          if (rider) socket.join(`rider:${rider._id}`);
+          if (rider) {
+            socket.join(`rider:${rider._id}`);
+            socket.join("riders:open"); // new unclaimed waybills
+          }
         })
         .catch((err) => console.error("[socket] rider room join failed:", err.message));
     }
+
+    // Everyone joins a room of their own, for booking updates.
+    socket.join(`customer:${userId}`);
 
     // Vendor auto-joins their dashboard room
     if (role === "vendor") {

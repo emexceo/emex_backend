@@ -18,6 +18,8 @@ const webhookRoutes = require("./routes/webhookRoutes");
 const adminRoute = require("./routes/adminRoute");
 const waybillRoutes = require("./routes/waybillRoutes");
 const referralRoutes = require("./routes/referralRoutes");
+const serviceRoutes = require("./routes/serviceRoutes");
+const bookingRoutes = require("./routes/bookingRoutes");
 
 const app = express();
 
@@ -37,9 +39,10 @@ app.use(helmet());
 app.use(
   cors({
     // No list configured (local development): allow any origin.
-    origin: allowedOrigins.length
-      ? (origin, cb) => cb(null, !origin || allowedOrigins.includes(origin))
-      : true,
+    // origin: allowedOrigins.length
+    //   ? (origin, cb) => cb(null, !origin || allowedOrigins.includes(origin))
+    //   : true,
+    origin: "*",
     credentials: false,
   }),
 );
@@ -70,6 +73,8 @@ app.use("/api", limits.global);
 app.use("/api/auth", authRoutes);
 app.use("/api/vendors", vendorRoutes);
 app.use("/api/menu", menuRoutes);
+app.use("/api/services", serviceRoutes);
+app.use("/api/bookings", bookingRoutes);
 app.use("/api/orders", orderRoutes);
 app.use("/api/riders", riderRoutes);
 app.use("/api/transactions", transactionRoutes);

@@ -9,7 +9,10 @@ const {
   verificationEmail,
   vendorVerificationEmail,
   riderVerificationEmail,
+  passwordResetEmail,
+  passwordChangedEmail,
 } = require("../utils/emailTemplates");
+const { resolveBusiness, cleanTags } = require("../config/vendorCategories");
 const { renderStatusPage, CLIENT_URL } = require("../utils/statusPage");
 const { generateReferralCode, normalizeCode } = require("../utils/codes");
 const { awardReferralBonus } = require("../services/points");
@@ -58,6 +61,8 @@ const registerUser = asyncHandler(async (req, res) => {
     role,
     businessName,
     businessType,
+    offering,
+    categories,
     vehicleType,
     setupKey,
     referralCode,
@@ -108,6 +113,22 @@ const registerUser = asyncHandler(async (req, res) => {
     throw new Error("Password must be between 8 and 128 characters");
   }
 
+  // Vendors: validate the business before creating any account, so a bad
+  // category never leaves a half-registered user behind.
+  let business = null;
+  if (resolvedRole === "vendor") {
+    if (!String(businessName || "").trim() || !businessType) {
+      res.status(400);
+      throw new Error("Business name and business type are required to register a vendor");
+    }
+    try {
+      business = resolveBusiness(businessType, offering);
+    } catch (err) {
+      res.status(400);
+      throw err;
+    }
+  }
+
   const userExists = await User.findOne({ email: cleanEmail });
   if (userExists) {
     res.status(400);
@@ -127,13 +148,6 @@ const registerUser = asyncHandler(async (req, res) => {
       res.status(400);
       throw new Error("A referral code can't be used by the person who owns it.");
     }
-  }
-
-  if (resolvedRole === "vendor" && (!businessName || !businessType)) {
-    res.status(400);
-    throw new Error(
-      "businessName and businessType are required to register a vendor",
-    );
   }
 
   let user;
@@ -169,7 +183,14 @@ const registerUser = asyncHandler(async (req, res) => {
   }
 
   if (user.role === "vendor") {
-    await Vendor.create({ owner: user._id, businessName, type: businessType });
+    await Vendor.create({
+      owner: user._id,
+      businessName: String(businessName).trim().slice(0, 120),
+      type: business.type,
+      offering: business.offering,
+      categories: cleanTags(categories),
+      contactPhone: user.phone,
+    });
   } else if (user.role === "rider") {
     await Rider.create({
       user: user._id,
@@ -339,6 +360,98 @@ const resendVerification = asyncHandler(async (req, res) => {
   return res.json(generic);
 });
 
+// @desc   Start a password reset: emails a single-use link, valid for 1 hour
+// @route  POST /api/auth/forgot-password
+// @access Public
+const forgotPassword = asyncHandler(async (req, res) => {
+  const email = String(req.body.email || "").trim().toLowerCase();
+
+  // The same answer whether or not the account exists, so this can't be used
+  // to find out who has registered.
+  const generic = {
+    success: true,
+    message: "If an account exists for that email, we've sent a link to reset the password.",
+  };
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return res.json(generic);
+
+  const user = await User.findOne({ email });
+  if (!user || !user.isActive) return res.json(generic);
+
+  const rawToken = user.generateResetToken();
+  await user.save({ validateBeforeSave: false });
+
+  const resetUrl = `${CLIENT_URL}/reset-password/${rawToken}?role=${encodeURIComponent(user.role)}`;
+  try {
+    await sendEmail({
+      to: user.email,
+      subject: "Reset your Emexstores password",
+      html: passwordResetEmail({ name: user.name, resetUrl }),
+    });
+  } catch (err) {
+    // Don't leave a live token behind for an email that never went out.
+    user.resetPasswordToken = undefined;
+    user.resetPasswordExpire = undefined;
+    await user.save({ validateBeforeSave: false });
+    console.error("Password reset email failed to send:", err.message);
+  }
+  return res.json(generic);
+});
+
+// @desc   Check a reset link is still usable (lets the page tell people early)
+// @route  GET /api/auth/reset-password/:token
+// @access Public
+const checkResetToken = asyncHandler(async (req, res) => {
+  const hashed = crypto.createHash("sha256").update(String(req.params.token || "")).digest("hex");
+  const user = await User.findOne({
+    resetPasswordToken: hashed,
+    resetPasswordExpire: { $gt: Date.now() },
+  }).select("_id role");
+  if (!user) {
+    res.status(400);
+    throw new Error("This reset link is invalid or has expired. Request a new one.");
+  }
+  res.json({ success: true, data: { role: user.role } });
+});
+
+// @desc   Set a new password with the emailed token
+// @route  POST /api/auth/reset-password/:token
+// @access Public
+const resetPassword = asyncHandler(async (req, res) => {
+  const { password } = req.body;
+  if (typeof password !== "string" || password.length < 8 || password.length > 128) {
+    res.status(400);
+    throw new Error("Password must be between 8 and 128 characters");
+  }
+
+  const hashed = crypto.createHash("sha256").update(String(req.params.token || "")).digest("hex");
+  const user = await User.findOne({
+    resetPasswordToken: hashed,
+    resetPasswordExpire: { $gt: Date.now() },
+  }).select("+resetPasswordToken +resetPasswordExpire +password");
+
+  if (!user) {
+    res.status(400);
+    throw new Error("This reset link is invalid or has expired. Request a new one.");
+  }
+
+  user.password = password; // hashed by the pre-save hook
+  user.resetPasswordToken = undefined;
+  user.resetPasswordExpire = undefined;
+  await user.save({ validateBeforeSave: false });
+
+  try {
+    await sendEmail({
+      to: user.email,
+      subject: "Your Emexstores password was changed",
+      html: passwordChangedEmail({ name: user.name }),
+    });
+  } catch (err) {
+    console.error("Password-changed email failed to send:", err.message);
+  }
+
+  res.json({ success: true, message: "Password updated. You can log in with your new password.", data: { role: user.role } });
+});
+
 // @desc   Login with email & password
 // @route  POST /api/auth/login
 // @access Public
@@ -358,10 +471,10 @@ const loginUser = asyncHandler(async (req, res) => {
     throw new Error("This account has been deactivated");
   }
 
-  // if (!user.isVerified && !ADMIN_ROLES.includes(user.role)) {
-  //   res.status(403);
-  //   throw new Error("Please verify your email before logging in");
-  // }
+  if (!user.isVerified && !ADMIN_ROLES.includes(user.role)) {
+    res.status(403);
+    throw new Error("Please verify your email before logging in");
+  }
 
   // Role-specific checks: each kind of account is validated against its
   // own profile before a token is issued.
@@ -409,4 +522,7 @@ module.exports = {
   getMe,
   verifyEmail,
   resendVerification,
+  forgotPassword,
+  checkResetToken,
+  resetPassword,
 };

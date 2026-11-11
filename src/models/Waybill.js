@@ -35,7 +35,12 @@ const pointSchema = new mongoose.Schema(
 const waybillSchema = new mongoose.Schema(
   {
     waybillId: { type: String, required: true, unique: true, index: true },
-    rider: { type: mongoose.Schema.Types.ObjectId, ref: "Rider", required: true, index: true },
+    // "direct": sent through one rider's page, so `rider` is set from the start.
+    // "open":   sent from the waybill hub without picking a rider. `rider` stays
+    //           null until an approved rider claims it from the open board.
+    dispatch: { type: String, enum: ["direct", "open"], default: "direct", index: true },
+    rider: { type: mongoose.Schema.Types.ObjectId, ref: "Rider", default: null, index: true },
+    claimedAt: Date,
 
     // The client who sent it. No account needed.
     sender: {
@@ -87,6 +92,7 @@ const waybillSchema = new mongoose.Schema(
 );
 
 waybillSchema.index({ rider: 1, status: 1, createdAt: -1 });
+waybillSchema.index({ dispatch: 1, rider: 1, status: 1, createdAt: 1 }); // the open board
 waybillSchema.index({ "payment.reference": 1 }, { unique: true });
 // Unpaid drafts clean themselves up after a day.
 waybillSchema.index(

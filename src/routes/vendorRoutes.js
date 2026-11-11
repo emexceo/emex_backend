@@ -3,6 +3,7 @@ const router = express.Router();
 const upload = require("../middleware/upload");
 const {
   getVendors,
+  getVendorMeta,
   getVendorById,
   getMyVendorProfile,
   updateMyVendorProfile,
@@ -53,6 +54,7 @@ router.post(
 );
 
 // Public listing route
+router.get("/meta", getVendorMeta); // before "/:id" so "meta" isn't read as an id
 router.get("/", getVendors);
 router.get(
   "/me/analytics",

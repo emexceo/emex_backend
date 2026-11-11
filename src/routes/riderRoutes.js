@@ -11,6 +11,8 @@ const {
   getActiveOrders,
   advanceOrderStatus,
   getMyWaybills,
+  getOpenWaybills,
+  claimOpenWaybill,
   advanceWaybillStatus,
   requestPayout,
   getMyPayouts,
@@ -29,6 +31,8 @@ router.patch("/me/orders/:id/status", advanceOrderStatus);
 
 // Channel 2: waybills clients send from the rider's public page
 router.get("/me/waybills", getMyWaybills);
+router.get("/me/waybills/open", getOpenWaybills);
+router.post("/me/waybills/:waybillId/claim", claimOpenWaybill);
 router.patch("/me/waybills/:waybillId/status", advanceWaybillStatus);
 
 router.get("/me/payouts", getMyPayouts);

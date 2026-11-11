@@ -6,7 +6,7 @@ const Waybill = require("../models/Waybill");
 const Payout = require("../models/Payout");
 const cfg = require("../config/business");
 const { advanceRiderOrder, RiderOrderError } = require("../services/riderOrders");
-const { advanceWaybill, WaybillError } = require("../services/waybillService");
+const { advanceWaybill, listOpenWaybills, claimWaybill, WaybillError } = require("../services/waybillService");
 const { createPayout, verifyBankAccount, maskBank, PayoutError } = require("../services/payouts");
 const { generateRiderCode } = require("../utils/codes");
 
@@ -186,6 +186,33 @@ const getMyWaybills = asyncHandler(async (req, res) => {
   res.json({ success: true, data: waybills });
 });
 
+// @desc   The open board: waybills sent without choosing a rider, waiting for someone to take them
+// @route  GET /api/riders/me/waybills/open
+// @access Private (rider)
+const getOpenWaybills = asyncHandler(async (req, res) => {
+  const rider = await requireRider(req, res);
+  const rows = rider.isApproved && rider.acceptingWaybills ? await listOpenWaybills(rider) : [];
+  res.json({
+    success: true,
+    data: rows,
+    meta: { canClaim: !!(rider.isApproved && rider.acceptingWaybills), isApproved: rider.isApproved, accepting: rider.acceptingWaybills },
+  });
+});
+
+// @desc   Take a waybill from the open board
+// @route  POST /api/riders/me/waybills/:waybillId/claim
+// @access Private (rider)
+const claimOpenWaybill = asyncHandler(async (req, res) => {
+  const rider = await requireRider(req, res);
+  try {
+    const waybill = await claimWaybill(rider, req.params.waybillId);
+    res.json({ success: true, data: waybill });
+  } catch (err) {
+    if (err instanceof WaybillError) throw withStatus(res, err);
+    throw err;
+  }
+});
+
 // @desc   Move a waybill along: picked_up -> in_transit -> delivered (or cancel before pickup)
 // @route  PATCH /api/riders/me/waybills/:waybillId/status
 // @access Private (rider)
@@ -276,6 +303,8 @@ module.exports = {
   getActiveOrders,
   advanceOrderStatus,
   getMyWaybills,
+  getOpenWaybills,
+  claimOpenWaybill,
   advanceWaybillStatus,
   requestPayout,
   getMyPayouts,

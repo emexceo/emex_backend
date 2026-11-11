@@ -11,16 +11,22 @@ const {
 } = require("../services/analystics");
 const { askAssistant, getAssistantStatus, AIError } = require("../services/vendorAI");
 const analyticsCache = require("../services/cache");
+const {
+  VENDOR_TYPES,
+  OFFERING_VALUES,
+  cleanTags,
+  resolveBusiness,
+  publicMeta,
+} = require("../config/vendorCategories");
 
 // @desc   Get vendors near a location, optionally filtered by type, sorted
 //         by distance (default) or by a recommendation score.
 // @route  GET /api/vendors?lng=..&lat=..&radiusKm=5&type=restaurant&sort=recommended&limit=8
 // @access Public
 
-// Mirrors the frontend's TABS type values exactly — restaurant, lounge,
-// spot ("Local spot"), grocery, mall. Anything else is rejected rather than
+// The allowed types come from config/vendorCategories.js (also served to the
+// client at GET /api/vendors/meta). Anything else is rejected rather than
 // silently passed into the Mongo filter.
-const VENDOR_TYPES = ["restaurant", "local spot", "grocery", "mall"];
 
 const DEFAULT_RADIUS_KM = 10;
 const MAX_RADIUS_KM = 50; // guards against someone passing radius=99999 and scanning the whole collection
@@ -35,12 +41,18 @@ function escapeRegex(str) {
 }
 
 const getVendors = async (req, res) => {
-  const { lat, lng, radius, type, search, sort, limit } = req.query;
+  const { lat, lng, radius, type, search, sort, limit, offering } = req.query;
 
   // --- Validate inputs up front; bad input is a 400, not a silent fallback ---
   if (type && !VENDOR_TYPES.includes(type)) {
     return res.status(400).json({
       message: `Invalid type "${type}". Must be one of: ${VENDOR_TYPES.join(", ")}.`,
+    });
+  }
+
+  if (offering && !OFFERING_VALUES.includes(offering)) {
+    return res.status(400).json({
+      message: `Invalid offering "${offering}". Must be one of: ${OFFERING_VALUES.join(", ")}.`,
     });
   }
 
@@ -71,8 +83,22 @@ const getVendors = async (req, res) => {
   // option or as a plain filter when there's no location to search from.
   const filters = {};
   if (type) filters.type = type;
-  if (search)
-    filters.businessName = { $regex: escapeRegex(search), $options: "i" };
+  if (offering) {
+    // "services" matches stores that take bookings (services-only AND both);
+    // "products" matches stores that sell items. Older vendors have no
+    // offering stored and count as products.
+    filters.offering =
+      offering === "services"
+        ? { $in: ["services", "both"] }
+        : offering === "products"
+          ? { $in: ["products", "both", null] }
+          : offering;
+  }
+  if (search) {
+    // Matches the store name or any of its sub-categories ("Braiding", "Jollof").
+    const rx = { $regex: escapeRegex(String(search).slice(0, 80)), $options: "i" };
+    filters.$or = [{ businessName: rx }, { categories: rx }];
+  }
 
   let vendors;
 
@@ -143,6 +169,7 @@ const getVendors = async (req, res) => {
     }
 
     vendors = await Vendor.aggregate(pipeline);
+    console.log(vendors)
   } else {
     // No coordinates — recommended just falls back to rating desc, distance
     // sort has nothing to sort by so it falls back to insertion order.
@@ -153,6 +180,14 @@ const getVendors = async (req, res) => {
   }
 
   res.json({ data: vendors });
+};
+
+// @desc   The business types, offerings and suggested tags the server accepts
+// @route  GET /api/vendors/meta
+// @access Public
+const getVendorMeta = (req, res) => {
+  res.set("Cache-Control", "public, max-age=300");
+  res.json({ success: true, data: publicMeta() });
 };
 
 // @desc   Get single vendor
@@ -194,7 +229,6 @@ const updateMyVendorProfile = asyncHandler(async (req, res) => {
     "description",
     "logoUrl",
     "coverImageUrl",
-    "categories",
     "address",
     "location",
     "contactPhone",
@@ -203,6 +237,48 @@ const updateMyVendorProfile = asyncHandler(async (req, res) => {
     "deliveryFee",
     "avgPrepTimeMins",
   ];
+
+  // Business kind: validated together, because which offerings make sense
+  // depends on the type (a repair shop can't be "products only").
+  if (req.body.type !== undefined || req.body.offering !== undefined) {
+    try {
+      const next = resolveBusiness(req.body.type ?? vendor.type, req.body.offering ?? vendor.offering);
+      vendor.type = next.type;
+      vendor.offering = next.offering;
+    } catch (err) {
+      res.status(400);
+      throw err;
+    }
+  }
+  if (req.body.categories !== undefined) vendor.categories = cleanTags(req.body.categories);
+
+  if (req.body.whatsappNumber !== undefined) {
+    const digits = String(req.body.whatsappNumber).replace(/\D/g, "");
+    // 0801… (local) -> 234801…; anything else must already be international.
+    const normalised = digits.startsWith("0") ? `234${digits.slice(1)}` : digits;
+    if (normalised && (normalised.length < 10 || normalised.length > 15)) {
+      res.status(400);
+      throw new Error("Enter a valid WhatsApp number, e.g. 0801 234 5678.");
+    }
+    vendor.whatsappNumber = normalised;
+  }
+
+  if (req.body.bookingSettings && typeof req.body.bookingSettings === "object") {
+    const b = req.body.bookingSettings;
+    const num = (v, min, max, fallback) => {
+      const n = Math.round(Number(v));
+      return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : fallback;
+    };
+    const cur = vendor.bookingSettings?.toObject?.() || vendor.bookingSettings || {};
+    vendor.bookingSettings = {
+      slotIntervalMins: num(b.slotIntervalMins, 5, 240, cur.slotIntervalMins ?? 30),
+      capacityPerSlot: num(b.capacityPerSlot, 1, 200, cur.capacityPerSlot ?? 1),
+      minNoticeMins: num(b.minNoticeMins, 0, 7 * 24 * 60, cur.minNoticeMins ?? 60),
+      maxAdvanceDays: num(b.maxAdvanceDays, 1, 180, cur.maxAdvanceDays ?? 30),
+      maxPartySize: num(b.maxPartySize, 1, 500, cur.maxPartySize ?? 10),
+      autoConfirm: b.autoConfirm === undefined ? !!cur.autoConfirm : b.autoConfirm === true || b.autoConfirm === "true",
+    };
+  }
 
   const addressChanged =
     req.body.address !== undefined && req.body.address !== vendor.address;
@@ -476,6 +552,7 @@ const approveVendor = asyncHandler(async (req, res) => {
 
 module.exports = {
   getVendors,
+  getVendorMeta,
   getVendorById,
   getMyVendorProfile,
   updateMyVendorProfile,

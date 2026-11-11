@@ -7,6 +7,8 @@ const { generateWaybillId, generateWaybillReference } = require("../utils/codes"
 const { recordCompletedJob } = require("./riderStats");
 const { emitTo } = require("./orderEvents");
 const { verifyTransaction } = require("./paystackService");
+const { haversineKm } = require("../utils/geo");
+const cfg = require("../config/business");
 
 class WaybillError extends Error {
   constructor(message, statusCode = 400) {
@@ -59,6 +61,9 @@ const stringOr = (v, max) => String(v ?? "").trim().slice(0, max);
  * client must pay with.
  */
 async function createWaybill({ riderCode, sender, pickup, dropoff, package: pkg }) {
+  // With a rider code the waybill goes straight to that rider; without one it
+  // goes on the open board for any approved rider to claim.
+  const direct = !!String(riderCode || "").trim();
   const size = ["small", "medium", "large"].includes(pkg?.size) ? pkg.size : "small";
   const emailOk = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(sender?.email || ""));
   if (!stringOr(sender?.name, 100) || !emailOk || !stringOr(sender?.phone, 30)) {
@@ -76,12 +81,13 @@ async function createWaybill({ riderCode, sender, pickup, dropoff, package: pkg 
   const to = parsePoint(dropoff, "drop-off");
 
   // Cheap checks are done; now the database and the routing service.
-  const rider = await findBookableRider(riderCode);
+  const rider = direct ? await findBookableRider(riderCode) : null;
   const priced = await quote({ pickup, dropoff, size });
 
   const waybill = await Waybill.create({
     waybillId: generateWaybillId(),
-    rider: rider._id,
+    dispatch: direct ? "direct" : "open",
+    rider: rider ? rider._id : null,
     sender: {
       name: stringOr(sender.name, 100),
       email: stringOr(sender.email, 200).toLowerCase(),
@@ -164,12 +170,14 @@ async function confirmPayment(waybill, paid) {
     console.error(`Could not record transaction for waybill ${confirmed.waybillId}:`, err.message);
   }
 
-  emitTo(`rider:${confirmed.rider}`, "waybill:new", {
+  const ping = {
     waybillId: confirmed.waybillId,
     pickup: confirmed.pickup?.address,
     dropoff: confirmed.dropoff?.address,
     fee: confirmed.fee,
-  });
+  };
+  if (confirmed.rider) emitTo(`rider:${confirmed.rider}`, "waybill:new", ping);
+  else emitTo("riders:open", "waybill:open", { ...ping, riderPayout: confirmed.riderPayout });
   return confirmed;
 }
 
@@ -202,6 +210,22 @@ async function advanceWaybill(riderId, waybillId, requested) {
     );
   }
 
+  // A rider who backs out of an open-board waybill puts it back on the board
+  // for someone else; the client keeps waiting and nobody is refunded.
+  if (requested === "cancelled" && waybill.dispatch === "open") {
+    waybill.rider = null;
+    waybill.claimedAt = undefined;
+    await waybill.save();
+    emitTo("riders:open", "waybill:open", {
+      waybillId: waybill.waybillId,
+      pickup: waybill.pickup?.address,
+      dropoff: waybill.dropoff?.address,
+      fee: waybill.fee,
+      riderPayout: waybill.riderPayout,
+    });
+    return waybill;
+  }
+
   waybill.pushStatus(requested);
   if (requested === "cancelled") {
     waybill.cancelReason = "Cancelled by the rider";
@@ -228,11 +252,92 @@ async function advanceWaybill(riderId, waybillId, requested) {
   return waybill;
 }
 
+/** Rider's current spot as { lat, lng }, or null if they've never shared one. */
+function riderPoint(rider) {
+  const c = rider?.currentLocation?.coordinates;
+  if (!Array.isArray(c) || c.length !== 2) return null;
+  const [lng, lat] = c;
+  return isCoord(lat, lng) ? { lat, lng } : null;
+}
+
+/** The open board: paid waybills nobody has claimed yet, nearest pickup first when we know where the rider is. */
+async function listOpenWaybills(rider) {
+  const waybills = await Waybill.find({ dispatch: "open", rider: null, status: "created" })
+    .sort("createdAt")
+    .limit(60)
+    .lean();
+  const here = riderPoint(rider);
+  const rows = waybills.map((w) => {
+    const [lng, lat] = w.pickup?.location?.coordinates || [];
+    return {
+      waybillId: w.waybillId,
+      pickup: w.pickup?.address,
+      dropoff: w.dropoff?.address,
+      size: w.package?.size,
+      description: w.package?.description,
+      distanceKm: w.distanceKm,
+      fee: w.fee,
+      riderPayout: w.riderPayout,
+      createdAt: w.createdAt,
+      pickupAwayKm: here && isCoord(lat, lng) ? Math.round(haversineKm(here.lat, here.lng, lat, lng) * 10) / 10 : null,
+    };
+  });
+  return rows.sort((a, b) => (a.pickupAwayKm ?? Infinity) - (b.pickupAwayKm ?? Infinity) || a.createdAt - b.createdAt);
+}
+
+/** First approved rider to claim wins; the update only matches an unclaimed waybill. */
+async function claimWaybill(riderDoc, waybillId) {
+  if (!riderDoc.isApproved) throw new WaybillError("Your rider account isn't approved yet.", 403);
+  if (!riderDoc.acceptingWaybills) throw new WaybillError("Turn on “Accept waybills” in your page settings first.", 409);
+
+  const claimed = await Waybill.findOneAndUpdate(
+    { waybillId: String(waybillId).toUpperCase(), dispatch: "open", rider: null, status: "created" },
+    { $set: { rider: riderDoc._id, claimedAt: new Date() } },
+    { new: true },
+  );
+  if (!claimed) throw new WaybillError("Someone else already took this waybill, or it was cancelled.", 409);
+  return claimed;
+}
+
+/** The sender gives up on a waybill no rider has picked up yet. Refund goes to finance. */
+async function cancelUnclaimed(waybillId) {
+  const now = new Date();
+  const cancelled = await Waybill.findOneAndUpdate(
+    { waybillId: String(waybillId).toUpperCase(), dispatch: "open", rider: null, status: "created" },
+    {
+      $set: { status: "cancelled", cancelReason: "Cancelled by the sender before a rider took it", refundDue: true },
+      $push: { statusHistory: { status: "cancelled", changedAt: now, note: "Cancelled by the sender" } },
+    },
+    { new: true },
+  );
+  if (!cancelled) {
+    throw new WaybillError("This waybill can't be cancelled any more. A rider may already have taken it.", 409);
+  }
+  return cancelled;
+}
+
+/** Cancels open waybills that sat unclaimed past the window and flags them for refund. */
+async function expireUnclaimedWaybills(now = new Date()) {
+  const cutoff = new Date(now.getTime() - cfg.WAYBILL_CLAIM_WINDOW_MINS * 60000);
+  const res = await Waybill.updateMany(
+    { dispatch: "open", rider: null, status: "created", "payment.paidAt": { $lt: cutoff } },
+    {
+      $set: { status: "cancelled", cancelReason: "No rider was available in time", refundDue: true },
+      $push: { statusHistory: { status: "cancelled", changedAt: now, note: "No rider claimed it in time" } },
+    },
+  );
+  return res.modifiedCount || 0;
+}
+
 /** The public view: enough for a client to follow their parcel, nothing about the rider's account. */
 function toPublicView(waybill, rider) {
   return {
     waybillId: waybill.waybillId,
     status: waybill.status,
+    dispatch: waybill.dispatch || "direct",
+    // Paid, and waiting on the open board for a rider to take it.
+    searchingForRider: waybill.status === "created" && !waybill.rider,
+    claimWindowMins: cfg.WAYBILL_CLAIM_WINDOW_MINS,
     package: waybill.package,
     pickup: { address: waybill.pickup?.address },
     dropoff: { address: waybill.dropoff?.address, contactName: waybill.dropoff?.contactName },
@@ -266,4 +371,8 @@ module.exports = {
   advanceWaybill,
   toPublicView,
   findBookableRider,
+  listOpenWaybills,
+  claimWaybill,
+  cancelUnclaimed,
+  expireUnclaimedWaybills,
 };

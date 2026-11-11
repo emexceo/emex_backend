@@ -204,6 +204,10 @@ const getOrderQuote = asyncHandler(async (req, res) => {
     res.status(404);
     throw new Error("Vendor not found");
   }
+  if (vendor.offering === "services") {
+    res.status(409);
+    throw new Error("This store takes bookings only. Book a service instead.");
+  }
 
   let pricing;
   try {
@@ -325,6 +329,10 @@ const placeOrder = asyncHandler(async (req, res) => {
   if (!vendor) {
     res.status(404);
     throw new Error("Vendor not found");
+  }
+  if (vendor.offering === "services") {
+    res.status(409);
+    throw new Error("This store takes bookings only. Book a service instead.");
   }
   if (!vendor.isOpen) {
     res.status(400);

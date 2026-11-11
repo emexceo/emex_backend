@@ -152,7 +152,39 @@ const riderVerificationEmail = ({ name, verifyUrl }) =>
     </p>
   `);
 
+// --- Password reset email ---
+const passwordResetEmail = ({ name, resetUrl }) =>
+  wrapper(`
+    <h1 style="margin:0 0 4px 0; font-family: Georgia, 'Fraunces', serif; font-size: 20px; color:${BRAND.text};">
+      Reset your password, ${first(name)}
+    </h1>
+    <p style="margin: 12px 0 0 0; font-size: 14px; line-height: 1.6; color:${BRAND.textMuted};">
+      We got a request to reset the password on your Emexstores account. Tap the button below to choose a new one.
+    </p>
+
+    ${button(resetUrl, "Choose a new password")}
+
+    ${fallbackLink(resetUrl)}
+
+    <p style="margin: 24px 0 0 0; font-size: 12px; color:${BRAND.textMuted}88;">
+      This link works once and expires in 1 hour. If you didn't ask for this, you can ignore this email — your password won't change.
+    </p>
+  `);
+
+const passwordChangedEmail = ({ name }) =>
+  wrapper(`
+    <h1 style="margin:0 0 4px 0; font-family: Georgia, 'Fraunces', serif; font-size: 20px; color:${BRAND.text};">
+      Your password was changed
+    </h1>
+    <p style="margin: 12px 0 0 0; font-size: 14px; line-height: 1.6; color:${BRAND.textMuted};">
+      Hi ${first(name)}, this is a confirmation that the password on your Emexstores account was just changed.
+      If this wasn't you, reset it again straight away and contact support.
+    </p>
+  `);
+
 module.exports = {
+  passwordResetEmail,
+  passwordChangedEmail,
   verificationEmail,
   vendorVerificationEmail,
   riderVerificationEmail,
