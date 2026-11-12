@@ -471,10 +471,10 @@ const loginUser = asyncHandler(async (req, res) => {
     throw new Error("This account has been deactivated");
   }
 
-  if (!user.isVerified && !ADMIN_ROLES.includes(user.role)) {
-    res.status(403);
-    throw new Error("Please verify your email before logging in");
-  }
+  // if (!user.isVerified && !ADMIN_ROLES.includes(user.role)) {
+  //   res.status(403);
+  //   throw new Error("Please verify your email before logging in");
+  // }
 
   // Role-specific checks: each kind of account is validated against its
   // own profile before a token is issued.
