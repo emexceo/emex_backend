@@ -20,6 +20,8 @@ const waybillRoutes = require("./routes/waybillRoutes");
 const referralRoutes = require("./routes/referralRoutes");
 const serviceRoutes = require("./routes/serviceRoutes");
 const bookingRoutes = require("./routes/bookingRoutes");
+const promotionRoutes = require("./routes/promotionRoutes");
+const sharedCartRoutes = require("./routes/sharedCartRoutes");
 
 const app = express();
 
@@ -76,6 +78,8 @@ app.use("/api/menu", menuRoutes);
 app.use("/api/services", serviceRoutes);
 app.use("/api/bookings", bookingRoutes);
 app.use("/api/orders", orderRoutes);
+app.use("/api/promotions", promotionRoutes);
+app.use("/api/shared-carts", sharedCartRoutes);
 app.use("/api/riders", riderRoutes);
 app.use("/api/transactions", transactionRoutes);
 app.use("/api/admin", adminRoute);

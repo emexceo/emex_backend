@@ -1,6 +1,7 @@
 const express = require('express');
 const { protect } = require('../middleware/auth'); // your existing auth middleware
 const c = require('../controllers/adminController');
+const promo = require('../controllers/promotionController');
 
 const router = express.Router();
 
@@ -28,5 +29,9 @@ router.patch('/withdrawals/:id', allow('superadmin', 'finance'), c.updateWithdra
 router.get('/waybills', allow('superadmin', 'logistics', 'finance'), c.getWaybills);
 router.patch('/waybills/:id/refunded', allow('superadmin', 'finance'), c.markWaybillRefunded);
 router.get('/transactions', allow('superadmin', 'finance'), c.getTransactions);
+
+router.get('/promotions', allow('superadmin', 'manager', 'finance'), promo.adminList);
+router.post('/promotions/featured', allow('superadmin', 'manager'), promo.adminFeature);
+router.patch('/promotions/:id', allow('superadmin', 'manager'), promo.adminSetDisabled);
 
 module.exports = router;

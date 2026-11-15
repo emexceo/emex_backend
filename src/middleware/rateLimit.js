@@ -34,6 +34,11 @@ module.exports = {
   waybillQuote: make(10 * MIN, 40, "Too many price checks. Try again shortly."),
   waybillTrack: make(10 * MIN, 60, "Too many lookups. Try again shortly."),
   publicRead: make(MIN, 60, "Too many requests. Please slow down."),
+  promoEvent: make(MIN, 120, "Too many requests. Please slow down."),
+  promoCreate: make(HOUR, 20, "Too many promotion requests. Try again later."),
+  sharedCartCreate: make(HOUR, 20, "Too many pay links created. Try again later."),
+  sharedCartRead: make(MIN, 60, "Too many requests. Please slow down."),
+  sharedCartPay: make(10 * MIN, 30, "Too many payment attempts. Try again shortly."),
   // The assistant costs money per question, so it is limited per vendor.
   aiChat: make(10 * MIN, 25, "You're asking questions very quickly. Please wait a few minutes and try again.", perUser),
   exportData: make(10 * MIN, 10, "Too many exports. Please try again in a few minutes.", perUser),

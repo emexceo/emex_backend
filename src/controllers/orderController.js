@@ -4,6 +4,7 @@ const jwt = require("jsonwebtoken");
 const asyncHandler = require("express-async-handler");
 const Order = require("../models/Order");
 const MenuItem = require("../models/MenuItem");
+const { StockError, isInStock, unitsLeft } = require("../models/MenuItem");
 const Vendor = require("../models/Vendor");
 const Rider = require("../models/Rider");
 const User = require("../models/User");
@@ -59,10 +60,12 @@ async function priceItems(vendor, items) {
 
   let itemsTotal = 0;
   const orderItems = [];
+  const wantedById = new Map(); // total quantity per item, across duplicate lines
 
   for (const reqItem of items) {
     const menuItem = byId.get(String(reqItem.menuItemId));
     if (!menuItem) throw httpError(`Menu item ${reqItem.menuItemId} is unavailable`);
+    if (!isInStock(menuItem)) throw httpError(`${menuItem.name} is out of stock.`, 409);
 
     let unitPrice = menuItem.price;
     const selectedOptions = [];
@@ -80,6 +83,12 @@ async function priceItems(vendor, items) {
     });
 
     const quantity = Math.min(MAX_QUANTITY, Math.max(1, parseInt(reqItem.quantity, 10) || 1));
+    const wanted = (wantedById.get(String(menuItem._id)) || 0) + quantity;
+    wantedById.set(String(menuItem._id), wanted);
+    const left = unitsLeft(menuItem);
+    if (left !== null && wanted > left) {
+      throw httpError(`Only ${left} of ${menuItem.name} left. Please lower the quantity.`, 409);
+    }
     const subtotal = unitPrice * quantity;
     itemsTotal += subtotal;
 
@@ -453,6 +462,23 @@ const placeOrder = asyncHandler(async (req, res) => {
       );
     }
 
+    // --- Take the stock ---
+    // The quote already refused anything out of stock, so this only fails when
+    // someone else bought the last unit while this customer was paying. The
+    // money has been taken by then, so the payment is flagged for a refund.
+    let stockTaken;
+    try {
+      stockTaken = await MenuItem.reserveStock(orderItems);
+    } catch (err) {
+      if (err instanceof StockError && transaction) {
+        await flagRefundDue(transaction, err.message);
+        err.message = `${err.message} Your payment will be refunded.`;
+      }
+      throw withStatus(res, err, 409);
+    }
+    const takenIds = new Set(stockTaken.map((l) => String(l.menuItem)));
+    const linesToSave = orderItems.map((i) => ({ ...i, stockTracked: takenIds.has(String(i.menuItem)) }));
+
     // --- Create the order ---
     let order;
     try {
@@ -462,7 +488,7 @@ const placeOrder = asyncHandler(async (req, res) => {
         vendorName: vendor.businessName,
         image: vendor.profileImage,
         orderType,
-        items: orderItems,
+        items: linesToSave,
         deliveryAddress: isPickup ? undefined : buildDeliveryAddress(deliveryAddress),
         pricing: { itemsTotal, deliveryFee, serviceFee, discount: 0, total },
         payment: {
@@ -481,6 +507,7 @@ const placeOrder = asyncHandler(async (req, res) => {
         delivery: !isPickup,
       });
     } catch (err) {
+      await MenuItem.releaseStock(stockTaken);
       // Two requests with the same reference got past the check above at the
       // same time; the unique index let only one through.
       if (err.code === 11000) {
@@ -533,7 +560,7 @@ const placeOrder = asyncHandler(async (req, res) => {
 // @route  GET /api/orders/my
 // @access Private (customer)
 const getMyOrders = asyncHandler(async (req, res) => {
-  const orders = await Order.find({ customer: req.user._id }).sort("-createdAt").limit(200).lean();
+  const orders = await Order.find({ customer: req.user._id }).select("-paidBy.email").sort("-createdAt").limit(200).lean();
   res.json({ success: true, count: orders.length, data: orders });
 });
 
@@ -553,6 +580,7 @@ const getVendorOrders = asyncHandler(async (req, res) => {
     .sort("-createdAt")
     .limit(300)
     .populate("customer", "name phone")
+    .select("-paidBy.email")
     .lean();
   res.json({ success: true, count: orders.length, data: orders });
 });
@@ -596,6 +624,7 @@ const getOrderById = asyncHandler(async (req, res) => {
 
   const data = order.toObject();
   if (data.vendor) delete data.vendor.owner;
+  if (data.paidBy) delete data.paidBy.email; // a payer's email isn't for the customer, vendor or rider
   res.json({ success: true, data });
 });
 
@@ -610,12 +639,34 @@ const VENDOR_NEXT = {
   preparing: ["ready_for_pickup", "cancelled"],
 };
 
-// Takes the order out of play: frees the rider's slot, returns points.
+// Takes the order out of play: frees the rider's slot, returns points and
+// puts the stock back. The stockRestored flag is claimed atomically, so the
+// units go back exactly once however many times this runs.
 async function releaseCancelledOrder(order) {
   if (order.rider) {
     await Rider.updateOne({ _id: order.rider }, { $pull: { currentOrders: order._id } });
   }
   await refundOrderPoints(order);
+
+  const claimed = await Order.findOneAndUpdate(
+    { _id: order._id, stockRestored: { $ne: true } },
+    { $set: { stockRestored: true } },
+    { new: true },
+  );
+  if (claimed) {
+    await MenuItem.releaseStock(claimed.items.filter((i) => i.stockTracked));
+  }
+}
+
+// Marks a payment that can't be fulfilled so finance knows to refund it.
+async function flagRefundDue(transaction, reason) {
+  try {
+    transaction.metadata = { ...transaction.metadata, refundDue: true, refundReason: reason };
+    transaction.markModified("metadata");
+    await transaction.save();
+  } catch (err) {
+    console.error(`Could not flag transaction ${transaction.reference} for refund:`, err.message);
+  }
 }
 
 // @desc   Vendor updates order status (confirmed -> preparing -> ready_for_pickup)
@@ -741,6 +792,12 @@ module.exports = {
   assignRider,
   updateOrderStatusByRider,
   cancelOrder,
+  // shared with the shared-cart ("pay for me") flow
+  priceItems,
+  computePricing,
+  buildDeliveryAddress,
+  releaseCancelledOrder,
+  flagRefundDue,
   // exported for tests
   cartHash,
   readQuote,

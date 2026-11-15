@@ -13,8 +13,8 @@ const mongoose = require("mongoose");
 const payoutSchema = new mongoose.Schema(
   {
     kind: { type: String, enum: ["rider", "referral"], required: true, index: true },
-    rider: { type: mongoose.Schema.Types.ObjectId, ref: "Rider", default: null, index: true },
-    user: { type: mongoose.Schema.Types.ObjectId, ref: "User", default: null, index: true },
+    rider: { type: mongoose.Schema.Types.ObjectId, ref: "Rider", default: null },
+    user: { type: mongoose.Schema.Types.ObjectId, ref: "User", default: null },
 
     amount: { type: Number, required: true, min: 1 }, // naira
     points: { type: Number, default: 0 }, // referral payouts: points that were debited
@@ -46,13 +46,17 @@ const payoutSchema = new mongoose.Schema(
   { timestamps: true },
 );
 
+// Named so the partial unique indexes can't collide with the plain lookup
+// ones (same key, same auto-name), which would stop them being built.
+payoutSchema.index({ rider: 1 }, { name: "rider_lookup" });
+payoutSchema.index({ user: 1 }, { name: "user_lookup" });
 payoutSchema.index(
   { rider: 1 },
-  { unique: true, partialFilterExpression: { open: true, rider: { $type: "objectId" } } },
+  { name: "rider_one_open", unique: true, partialFilterExpression: { open: true, rider: { $type: "objectId" } } },
 );
 payoutSchema.index(
   { user: 1 },
-  { unique: true, partialFilterExpression: { open: true, user: { $type: "objectId" } } },
+  { name: "user_one_open", unique: true, partialFilterExpression: { open: true, user: { $type: "objectId" } } },
 );
 
 module.exports = mongoose.model("Payout", payoutSchema);

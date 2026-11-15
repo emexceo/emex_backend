@@ -16,7 +16,11 @@ const serviceSchema = new mongoose.Schema(
     durationMins: { type: Number, default: 30, min: 5, max: 12 * 60 },
     // Reservation-style services (a table, a hall) ask how many people.
     askPartySize: { type: Boolean, default: false },
+    // false hides the service from the storefront entirely.
     isAvailable: { type: Boolean, default: true },
+    // The vendor's "not available right now" switch: still listed, but it
+    // can't be booked until the vendor turns it back on.
+    soldOut: { type: Boolean, default: false },
   },
   { timestamps: true },
 );

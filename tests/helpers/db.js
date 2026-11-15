@@ -16,7 +16,9 @@ async function connect() {
     uri = memory.getUri();
   }
   await mongoose.connect(uri, { dbName: `emex_test_${process.pid}` });
-  // Make sure unique / partial indexes exist before the first insert.
+  // Make sure unique / partial indexes exist before the first insert. A model
+  // that can't build its indexes is a real bug (a missing unique index means a
+  // missing safety rule), so fail loudly instead of carrying on.
   await Promise.all(Object.values(mongoose.models).map((m) => m.init()));
 }
 

@@ -18,7 +18,6 @@ const withdrawalSchema = new mongoose.Schema(
       type: mongoose.Schema.Types.ObjectId,
       ref: "Vendor",
       required: true,
-      index: true,
     },
     amount: { type: Number, required: true, min: 1 }, // naira
     currency: { type: String, default: "NGN" },
@@ -52,9 +51,13 @@ const withdrawalSchema = new mongoose.Schema(
   { timestamps: true },
 );
 
+// Named, so these two never collide: an unnamed unique index on { vendor: 1 }
+// gets the same auto-name as a plain one, MongoDB refuses to build it, and
+// the one-withdrawal-at-a-time rule silently stops being enforced.
+withdrawalSchema.index({ vendor: 1 }, { name: "vendor_lookup" });
 withdrawalSchema.index(
   { vendor: 1 },
-  { unique: true, partialFilterExpression: { inFlight: true } },
+  { name: "vendor_one_in_flight", unique: true, partialFilterExpression: { inFlight: true } },
 );
 
 module.exports = mongoose.model("Withdrawal", withdrawalSchema);

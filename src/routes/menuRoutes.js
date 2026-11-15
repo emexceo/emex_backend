@@ -2,7 +2,7 @@ const multer = require("multer");
 const cloudinary = require('cloudinary').v2;
 
 const express = require('express');
-const { createMenuItem, updateMenuItem, deleteMenuItem, getMenuForVendor } = require('../controllers/menuController');
+const { createMenuItem, updateMenuItem, updateStock, deleteMenuItem, getMenuForVendor, getMyMenu } = require('../controllers/menuController');
 const { protect, authorize } = require('../middleware/auth');
 
 const router = express.Router();
@@ -46,6 +46,8 @@ const uploadMenuImage = async (req, res, next) => {
 router.post('/', protect, authorize('vendor'), createMenuItem);
 router.post("/upload-image", protect, authorize("vendor"), upload.single("image"), uploadMenuImage);
 router.get('/vendor/:vendorId', getMenuForVendor);
+router.get('/mine', protect, authorize('vendor'), getMyMenu);
+router.patch('/:id/stock', protect, authorize('vendor'), updateStock);
 router.put('/:id', protect, authorize('vendor'), updateMenuItem);
 router.delete('/:id', protect, authorize('vendor'), deleteMenuItem);
 

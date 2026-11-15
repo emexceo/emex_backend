@@ -44,6 +44,10 @@ const availability = asyncHandler(async (req, res) => {
     res.status(409);
     throw new Error("This store doesn't take bookings.");
   }
+  if (service.soldOut) {
+    res.status(409);
+    throw new Error("That service isn't available right now.");
+  }
   try {
     const result = await getAvailability({ vendor, service, dateStr: String(date || "") });
     res.json({

@@ -31,6 +31,7 @@ const transactionSchema = new mongoose.Schema(
       enum: [
         "order_payment",
         "waybill_payment",
+        "promotion_payment",
         "vendor_payout",
         "rider_payout",
         "rider_earning",

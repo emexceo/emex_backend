@@ -25,6 +25,12 @@ const generateWaybillReference = () => `EMXWB-${crypto.randomBytes(12).toString(
 /** Booking code a customer shows at the store, e.g. "BK-7K3M9Q". */
 const generateBookingCode = () => `BK-${randomCode(6)}`;
 
+/** Link code for a shared cart, e.g. "K7M2QX9PTH4W" (~60 bits, so it can't be guessed). */
+const generateSharedCartCode = () => randomCode(12);
+
+/** Paystack reference for a shared-cart payment attempt (letters, digits and dashes only). */
+const generateSharedCartReference = () => `EMXSC-${crypto.randomBytes(12).toString("hex")}`;
+
 const normalizeCode = (value) =>
   String(value || "")
     .trim()
@@ -36,5 +42,7 @@ module.exports = {
   generateWaybillId,
   generateWaybillReference,
   generateBookingCode,
+  generateSharedCartCode,
+  generateSharedCartReference,
   normalizeCode,
 };

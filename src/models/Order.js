@@ -11,6 +11,9 @@ const orderItemSchema = new mongoose.Schema(
     image: String, // snapshot of the item's image at time of order
     unitPrice: Number, // snapshot (base price + selected option modifiers)
     quantity: { type: Number, required: true, min: 1 },
+    // True when this line took units from tracked stock, so a cancelled order
+    // knows what to put back.
+    stockTracked: { type: Boolean, default: false },
     selectedOptions: [
       {
         groupName: String,
@@ -108,6 +111,15 @@ const orderSchema = new mongoose.Schema(
       pointsValue: { type: Number, default: 0, min: 0 }, // naira those points covered
       pointsRefunded: { type: Boolean, default: false },
     },
+    // Set when someone else paid for this order through a shared cart link.
+    // `customer` is still the person who ordered, so the order, the receipt and
+    // the payment record all belong to them.
+    paidBy: {
+      name: String,
+      email: String,
+      sharedCart: { type: mongoose.Schema.Types.ObjectId, ref: "SharedCart" },
+    },
+    stockRestored: { type: Boolean, default: false },
     // What the rider earns for this delivery. Set when the order is placed,
     // credited to the rider's revenue and balance once, on delivery.
     riderPayout: { type: Number, default: 0 },

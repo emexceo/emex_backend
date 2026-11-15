@@ -12,7 +12,7 @@ const ownVendor = async (req, res) => {
   return vendor;
 };
 
-const FIELDS = ["name", "description", "image", "category", "price", "priceType", "durationMins", "askPartySize", "isAvailable"];
+const FIELDS = ["name", "description", "image", "category", "price", "priceType", "durationMins", "askPartySize", "isAvailable", "soldOut"];
 
 function pick(body) {
   const out = {};
@@ -27,6 +27,7 @@ function pick(body) {
   if (out.priceType !== undefined && !["fixed", "from"].includes(out.priceType)) delete out.priceType;
   if (out.askPartySize !== undefined) out.askPartySize = out.askPartySize === true || out.askPartySize === "true";
   if (out.isAvailable !== undefined) out.isAvailable = out.isAvailable === true || out.isAvailable === "true";
+  if (out.soldOut !== undefined) out.soldOut = out.soldOut === true || out.soldOut === "true";
   return out;
 }
 
@@ -58,7 +59,8 @@ const getServicesForVendor = asyncHandler(async (req, res) => {
     throw new Error("Store not found");
   }
   const services = await Service.find({ vendor: vendorId, isAvailable: true }).sort({ category: 1, name: 1 }).lean();
-  res.json({ success: true, count: services.length, data: services });
+  // Unavailable services stay listed but can't be booked.
+  res.json({ success: true, count: services.length, data: services.map((s) => ({ ...s, bookable: !s.soldOut })) });
 });
 
 // @desc   The logged-in vendor's own services, including hidden ones

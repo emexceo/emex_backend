@@ -4,8 +4,12 @@ const User = require('../models/User');
 const Waybill = require('../models/Waybill');
 const Withdrawal = require('../models/Withdrawal');
 const Payout = require('../models/Payout');
+const Promotion = require('../models/Promotion');
+const SharedCart = require('../models/SharedCart');
 const { confirmPayment, WaybillError } = require('../services/waybillService');
 const { settlePayout } = require('../services/payouts');
+const promotions = require('../services/promotionService');
+const sharedCarts = require('../services/sharedCartService');
 // The helper from the Paystack service module (HMAC-SHA512 check). Adjust the path.
 const { isValidWebhookSignature } = require('../services/paystackService');
 
@@ -66,6 +70,47 @@ async function handleChargeSuccess(data) {
       if (err instanceof WaybillError) {
         // Wrong amount: log it for finance, but don't make Paystack retry forever.
         console.error(`Waybill webhook rejected for ${reference}: ${err.message}`);
+        return;
+      }
+      throw err;
+    }
+    return;
+  }
+
+  // A billboard promotion: switch it on even if the store closed the tab.
+  const promotion = await Promotion.findOne({ 'payment.reference': reference });
+  if (promotion) {
+    try {
+      await promotions.confirmPayment(promotion, {
+        status: 'success',
+        currency: data.currency,
+        amountKobo: data.amount,
+      });
+    } catch (err) {
+      if (err instanceof promotions.PromotionError) {
+        console.error(`Promotion webhook rejected for ${reference}: ${err.message}`);
+        return;
+      }
+      throw err;
+    }
+    return;
+  }
+
+  // Someone paying for a shared cart: make the order even if they closed the tab.
+  const sharedCart = await SharedCart.findOne({ 'payment.references': reference });
+  if (sharedCart) {
+    try {
+      await sharedCarts.finalizePayment(sharedCart, {
+        status: 'success',
+        currency: data.currency,
+        amountKobo: data.amount,
+        reference,
+      });
+    } catch (err) {
+      // Wrong amount, sold out, or "still processing": logged, and Paystack is
+      // not asked to retry (a refund-flagged payment is already recorded).
+      if (err instanceof sharedCarts.SharedCartError) {
+        console.error(`Shared cart webhook for ${reference}: ${err.message}`);
         return;
       }
       throw err;

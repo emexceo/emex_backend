@@ -143,7 +143,7 @@ const clean = (v, max) => String(v ?? "").trim().slice(0, max);
  */
 async function createBooking({ customer, vendor, service, startsAt, partySize, contactName, contactPhone, note }) {
   if (vendor.offering === "products") throw new BookingError("This store doesn't take bookings.", 409);
-  if (!service.isAvailable) throw new BookingError("That service isn't available right now.", 409);
+  if (!service.isAvailable || service.soldOut) throw new BookingError("That service isn't available right now.", 409);
 
   const start = new Date(startsAt);
   if (Number.isNaN(start.getTime())) throw new BookingError("Pick a valid time.");

@@ -39,7 +39,7 @@ describe("vendor categories (single source of truth)", () => {
   test("resolveBusiness rejects unknown types and impossible combinations", () => {
     expect(() => cats.resolveBusiness("spaceship")).toThrow(/valid business type/);
     expect(() => cats.resolveBusiness("restaurant", "banana")).toThrow(/products, offer services/);
-    expect(() => cats.resolveBusiness("repairs", "products")).toThrow(/can't be set/);
+    expect(() => cats.resolveBusiness("laundry", "products")).toThrow(/can't be set/);
     expect(() => cats.resolveBusiness("grocery", "services")).toThrow(/can't be set/);
   });
 

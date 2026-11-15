@@ -44,6 +44,36 @@ module.exports = {
   // claims it within this many minutes it is cancelled and flagged for refund.
   WAYBILL_CLAIM_WINDOW_MINS: num("WAYBILL_CLAIM_WINDOW_MINS", 60) || 60,
 
+  // --- Billboard (paid promotion slots on the homepage) --------------------
+  // Plans a store can buy. Override the whole list with BILLBOARD_PLANS, a JSON
+  // array like [{"id":"w1","label":"1 week","days":7,"priceNgn":6000}].
+  BILLBOARD_PLANS: (() => {
+    const fallback = [
+      { id: "d3", label: "3 days", days: 3, priceNgn: 3000 },
+      { id: "d7", label: "1 week", days: 7, priceNgn: 6000 },
+      { id: "d14", label: "2 weeks", days: 14, priceNgn: 10000 },
+      { id: "d30", label: "1 month", days: 30, priceNgn: 18000 },
+    ];
+    try {
+      const parsed = JSON.parse(process.env.BILLBOARD_PLANS || "null");
+      const ok =
+        Array.isArray(parsed) &&
+        parsed.length > 0 &&
+        parsed.every((p) => p && p.id && Number(p.days) > 0 && Number(p.priceNgn) > 0);
+      return ok
+        ? parsed.map((p) => ({ id: String(p.id), label: String(p.label || `${p.days} days`), days: Number(p.days), priceNgn: Number(p.priceNgn) }))
+        : fallback;
+    } catch {
+      return fallback;
+    }
+  })(),
+  // How long each slide stays up before the billboard moves to the next one.
+  BILLBOARD_ROTATE_MS: num("BILLBOARD_ROTATE_MS", 6000) || 6000,
+
+  // --- Shared carts ("pay for my order" links) -----------------------------
+  SHARED_CART_TTL_HOURS: num("SHARED_CART_TTL_HOURS", 24) || 24,
+  SHARED_CART_MAX_OPEN: num("SHARED_CART_MAX_OPEN", 5) || 5,
+
   // --- Cash on delivery ----------------------------------------------------
   // The checkout only offers Paystack. COD stays off unless explicitly enabled.
   ALLOW_COD: process.env.ALLOW_COD === "true",
