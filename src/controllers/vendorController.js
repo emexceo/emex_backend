@@ -169,7 +169,6 @@ const getVendors = async (req, res) => {
     }
 
     vendors = await Vendor.aggregate(pipeline);
-    console.log(vendors)
   } else {
     // No coordinates — recommended just falls back to rating desc, distance
     // sort has nothing to sort by so it falls back to insertion order.
@@ -250,7 +249,14 @@ const updateMyVendorProfile = asyncHandler(async (req, res) => {
       throw err;
     }
   }
-  if (req.body.categories !== undefined) vendor.categories = cleanTags(req.body.categories);
+  if (req.body.categories !== undefined) {
+    try {
+      vendor.categories = cleanTags(req.body.categories);
+    } catch (err) {
+      res.status(400);
+      throw err;
+    }
+  }
 
   if (req.body.whatsappNumber !== undefined) {
     const digits = String(req.body.whatsappNumber).replace(/\D/g, "");
@@ -451,6 +457,18 @@ async function getVendorOrderHistoryHandler(req, res) {
   }
 }
 
+/** GET /vendors/me/wallet: balance, pending, available and the latest movements (orders, bookings, withdrawals). */
+async function getVendorWalletHandler(req, res) {
+  try {
+    const vendorId = await requireOwnVendorId(req, res);
+    if (!vendorId) return;
+    res.set("Cache-Control", "no-store");
+    return res.json({ success: true, data: await require("../services/walletService").getWalletView(vendorId) });
+  } catch (err) {
+    return sendAnalyticsError(res, "getVendorWallet", req, err);
+  }
+}
+
 /** GET /vendors/me/wallet/transactions?type=all|order_payment|withdrawal&page=1&limit=15 */
 async function getVendorWalletHistoryHandler(req, res) {
   try {
@@ -563,6 +581,7 @@ module.exports = {
   getVendorAnalyticsHandler,
   getVendorOrderHistoryHandler,
   getVendorWalletHistoryHandler,
+  getVendorWalletHandler,
   exportVendorOrdersHandler,
   getAIStatusHandler,
   aiChatHandler,

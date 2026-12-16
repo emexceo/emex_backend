@@ -6,10 +6,14 @@ const Withdrawal = require('../models/Withdrawal');
 const Payout = require('../models/Payout');
 const Promotion = require('../models/Promotion');
 const SharedCart = require('../models/SharedCart');
+const Booking = require('../models/Booking');
+const Membership = require('../models/Membership');
 const { confirmPayment, WaybillError } = require('../services/waybillService');
 const { settlePayout } = require('../services/payouts');
 const promotions = require('../services/promotionService');
 const sharedCarts = require('../services/sharedCartService');
+const { confirmBookingPayment, BookingError } = require('../services/bookingService');
+const { confirmMembershipPayment } = require('../services/membershipService');
 // The helper from the Paystack service module (HMAC-SHA512 check). Adjust the path.
 const { isValidWebhookSignature } = require('../services/paystackService');
 
@@ -111,6 +115,37 @@ async function handleChargeSuccess(data) {
       // not asked to retry (a refund-flagged payment is already recorded).
       if (err instanceof sharedCarts.SharedCartError) {
         console.error(`Shared cart webhook for ${reference}: ${err.message}`);
+        return;
+      }
+      throw err;
+    }
+    return;
+  }
+
+  // A booking payment: confirm it even if the customer closed the tab.
+  const booking = await Booking.findOne({ 'payment.reference': reference });
+  if (booking) {
+    try {
+      await confirmBookingPayment(booking, { status: 'success', currency: data.currency, amountKobo: data.amount });
+    } catch (err) {
+      // Wrong amount: logged for finance, and Paystack is not asked to retry forever.
+      if (err instanceof BookingError) {
+        console.error(`Booking webhook rejected for ${reference}: ${err.message}`);
+        return;
+      }
+      throw err;
+    }
+    return;
+  }
+
+  // A membership payment.
+  const membership = await Membership.findOne({ 'payment.reference': reference });
+  if (membership) {
+    try {
+      await confirmMembershipPayment(membership, { status: 'success', currency: data.currency, amountKobo: data.amount });
+    } catch (err) {
+      if (err instanceof BookingError) {
+        console.error(`Membership webhook rejected for ${reference}: ${err.message}`);
         return;
       }
       throw err;

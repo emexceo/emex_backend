@@ -1,6 +1,7 @@
 const mongoose = require("mongoose");
 const Withdrawal = require("../models/Withdrawal");
 const orderRepo = require("./orderRepo");
+const serviceEarnings = require("./bookingEarnings");
 const { roundMoney } = require("../utils/money");
 
 const MIN_WITHDRAWAL = Number(process.env.MIN_WITHDRAWAL_NGN) || 1000;
@@ -50,10 +51,16 @@ async function getCommittedWithdrawals(vendorId) {
  *   inTransit      - withdrawals requested but not yet in the bank
  */
 async function getWalletSummary(vendorId) {
-  const [earnings, withdrawals] = await Promise.all([
+  const [orderEarnings, serviceMoney, withdrawals] = await Promise.all([
     orderRepo.computeWalletEarnings(vendorId),
+    serviceEarnings.computeBookingEarnings(vendorId),
     getWithdrawalTotals(vendorId),
   ]);
+  // Orders and services share one wallet; services are the vendor's share after the platform's cut.
+  const earnings = {
+    completed: orderEarnings.completed + serviceMoney.completed,
+    inProgress: orderEarnings.inProgress + serviceMoney.inProgress,
+  };
 
   const available = Math.max(0, earnings.completed - withdrawals.committed);
 
@@ -96,13 +103,14 @@ const newestFirst = (a, b) => new Date(b.date) - new Date(a.date);
 
 /** Wallet figures plus the 5 most recent movements (earnings and withdrawals). */
 async function getWalletView(vendorId) {
-  const [summary, recentEarnings, recentWithdrawals] = await Promise.all([
+  const [summary, recentEarnings, recentServices, recentWithdrawals] = await Promise.all([
     getWalletSummary(vendorId),
     orderRepo.findRecentEarnings(vendorId, 5),
+    serviceEarnings.findRecentServiceEarnings(vendorId, 5),
     Withdrawal.find({ vendor: vendorId }).sort({ createdAt: -1 }).limit(5).lean(),
   ]);
 
-  const transactions = [...recentEarnings.map(earningToTransaction), ...recentWithdrawals.map(withdrawalToTransaction)]
+  const transactions = [...recentEarnings.map(earningToTransaction), ...recentServices, ...recentWithdrawals.map(withdrawalToTransaction)]
     .sort(newestFirst)
     .slice(0, 5);
 
@@ -122,15 +130,17 @@ async function getWalletTransactions(vendorId, { page = 1, limit = 15, type = "a
   const wantEarnings = type === "all" || type === "order_payment";
   const wantWithdrawals = type === "all" || type === "withdrawal";
 
-  const [earnings, withdrawals, earningCount, withdrawalCount] = await Promise.all([
+  const [earnings, services, withdrawals, earningCount, serviceCount, withdrawalCount] = await Promise.all([
     wantEarnings ? orderRepo.findRecentEarnings(vendorId, window) : [],
+    wantEarnings ? serviceEarnings.findRecentServiceEarnings(vendorId, window) : [],
     wantWithdrawals ? Withdrawal.find({ vendor: vendorId }).sort({ createdAt: -1 }).limit(window).lean() : [],
     wantEarnings ? orderRepo.countEarnings(vendorId) : 0,
+    wantEarnings ? serviceEarnings.countServiceEarnings(vendorId) : 0,
     wantWithdrawals ? Withdrawal.countDocuments({ vendor: vendorId }) : 0,
   ]);
 
-  const merged = [...earnings.map(earningToTransaction), ...withdrawals.map(withdrawalToTransaction)].sort(newestFirst);
-  const total = earningCount + withdrawalCount;
+  const merged = [...earnings.map(earningToTransaction), ...services, ...withdrawals.map(withdrawalToTransaction)].sort(newestFirst);
+  const total = earningCount + serviceCount + withdrawalCount;
   const start = (page - 1) * limit;
 
   return {

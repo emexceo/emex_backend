@@ -116,6 +116,7 @@ const registerUser = asyncHandler(async (req, res) => {
   // Vendors: validate the business before creating any account, so a bad
   // category never leaves a half-registered user behind.
   let business = null;
+  let vendorTags = [];
   if (resolvedRole === "vendor") {
     if (!String(businessName || "").trim() || !businessType) {
       res.status(400);
@@ -123,6 +124,7 @@ const registerUser = asyncHandler(async (req, res) => {
     }
     try {
       business = resolveBusiness(businessType, offering);
+      vendorTags = cleanTags(categories); // checked before the account is created
     } catch (err) {
       res.status(400);
       throw err;
@@ -188,7 +190,7 @@ const registerUser = asyncHandler(async (req, res) => {
       businessName: String(businessName).trim().slice(0, 120),
       type: business.type,
       offering: business.offering,
-      categories: cleanTags(categories),
+      categories: vendorTags,
       contactPhone: user.phone,
     });
   } else if (user.role === "rider") {

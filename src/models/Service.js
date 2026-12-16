@@ -16,6 +16,10 @@ const serviceSchema = new mongoose.Schema(
     durationMins: { type: Number, default: 30, min: 5, max: 12 * 60 },
     // Reservation-style services (a table, a hall) ask how many people.
     askPartySize: { type: Boolean, default: false },
+    // Can the store do this one at the customer's location? Only matters when
+    // the store's rules allow home visits; set false for e.g. a facial or a
+    // treadmill session that needs the store's equipment.
+    homeEligible: { type: Boolean, default: true },
     // false hides the service from the storefront entirely.
     isAvailable: { type: Boolean, default: true },
     // The vendor's "not available right now" switch: still listed, but it

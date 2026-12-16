@@ -15,6 +15,7 @@ const {
   getVendorAnalyticsHandler,
   getVendorOrderHistoryHandler,
   getVendorWalletHistoryHandler,
+  getVendorWalletHandler,
   exportVendorOrdersHandler,
   getAIStatusHandler,
   aiChatHandler,
@@ -64,6 +65,7 @@ router.get(
 );
 router.get("/me/analytics/orders", protect, authorize("vendor"), getVendorOrderHistoryHandler);
 router.get("/me/analytics/export", protect, authorize("vendor"), limits.exportData, exportVendorOrdersHandler);
+router.get("/me/wallet", protect, authorize("vendor"), getVendorWalletHandler);
 router.get("/me/wallet/transactions", protect, authorize("vendor"), getVendorWalletHistoryHandler);
 
 // AI business assistant

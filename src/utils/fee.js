@@ -97,4 +97,5 @@ module.exports = {
   calculateWaybillFee,
   riderEarning,
   paystackFeeOn,
+  grossUpForPaystack,
 };

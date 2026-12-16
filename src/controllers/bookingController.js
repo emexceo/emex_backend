@@ -4,9 +4,15 @@ const Booking = require("../models/Booking");
 const Service = require("../models/Service");
 const Vendor = require("../models/Vendor");
 const { ACTIVE_BOOKING_STATUSES, BOOKING_STATUSES } = require("../models/Booking");
+const rulesLib = require("../config/serviceRules");
 const {
   BookingError,
   getAvailability,
+  loadRules,
+  buildQuote,
+  publicQuote,
+  paymentInit,
+  confirmBookingWithPaystack,
   createBooking,
   vendorAdvance,
   customerCancel,
@@ -49,7 +55,11 @@ const availability = asyncHandler(async (req, res) => {
     throw new Error("That service isn't available right now.");
   }
   try {
-    const result = await getAvailability({ vendor, service, dateStr: String(date || "") });
+    // A home visit can need more notice than an in-store booking.
+    const rules = await loadRules(vendor);
+    const modes = rulesLib.allowedModes(vendor.type, rules, service);
+    const picked = modes.find((m) => m.mode === req.query.mode) || modes[0];
+    const result = await getAvailability({ vendor, service, dateStr: String(date || ""), extraNoticeMins: picked.extraNoticeMins || 0 });
     res.json({
       success: true,
       data: { ...result, durationMins: service.durationMins, autoConfirm: settingsOf(vendor).autoConfirm },
@@ -60,10 +70,26 @@ const availability = asyncHandler(async (req, res) => {
   }
 });
 
-// @desc   Book a service
+// @desc   Price a booking before the customer commits: the ways to receive it,
+//         membership status, and the exact total
+// @route  POST /api/bookings/quote   body: { vendorId, serviceId, mode? }
+const quote = asyncHandler(async (req, res) => {
+  const { vendorId, serviceId, mode } = req.body;
+  const { vendor, service } = await loadVendorAndService(res, vendorId, serviceId);
+  try {
+    const q = await buildQuote({ customer: req.user, vendor, service, mode });
+    res.json({ success: true, data: publicQuote(q) });
+  } catch (err) {
+    if (err instanceof BookingError) throw withStatus(res, err);
+    throw err;
+  }
+});
+
+// @desc   Book a service. When payment is due the booking is created
+//         `awaiting_payment` and `payment` tells the client how to pay.
 // @route  POST /api/bookings
 const create = asyncHandler(async (req, res) => {
-  const { vendorId, serviceId, startsAt, partySize, contactName, contactPhone, note } = req.body;
+  const { vendorId, serviceId, startsAt, partySize, contactName, contactPhone, note, mode, address, agreedToHouseRules } = req.body;
   const { vendor, service } = await loadVendorAndService(res, vendorId, serviceId);
   try {
     const booking = await createBooking({
@@ -75,8 +101,52 @@ const create = asyncHandler(async (req, res) => {
       contactName: contactName || req.user.name,
       contactPhone: contactPhone || req.user.phone,
       note,
+      mode,
+      address,
+      agreedToHouseRules,
     });
-    res.status(201).json({ success: true, data: toCustomerView(booking) });
+    res.status(201).json({ success: true, data: toCustomerView(booking), payment: paymentInit(booking, req.user) });
+  } catch (err) {
+    if (err instanceof BookingError) throw withStatus(res, err);
+    throw err;
+  }
+});
+
+// @desc   Resume paying for a booking that is still holding its slot
+// @route  POST /api/bookings/:id/pay
+const pay = asyncHandler(async (req, res) => {
+  if (!mongoose.isValidObjectId(req.params.id)) {
+    res.status(404);
+    throw new Error("Booking not found.");
+  }
+  const booking = await Booking.findOne({ _id: req.params.id, customer: req.user._id });
+  if (!booking) {
+    res.status(404);
+    throw new Error("Booking not found.");
+  }
+  const init = booking.holdExpiresAt && booking.holdExpiresAt > new Date() ? paymentInit(booking, req.user) : null;
+  if (!init) {
+    res.status(409);
+    throw new Error("The payment window for this booking has ended. Please book again.");
+  }
+  res.json({ success: true, data: toCustomerView(booking), payment: init });
+});
+
+// @desc   After paying: ask Paystack and move the booking on
+// @route  POST /api/bookings/:id/confirm
+const confirm = asyncHandler(async (req, res) => {
+  if (!mongoose.isValidObjectId(req.params.id)) {
+    res.status(404);
+    throw new Error("Booking not found.");
+  }
+  const booking = await Booking.findOne({ _id: req.params.id, customer: req.user._id });
+  if (!booking) {
+    res.status(404);
+    throw new Error("Booking not found.");
+  }
+  try {
+    const updated = await confirmBookingWithPaystack(booking);
+    res.json({ success: true, data: toCustomerView(updated) });
   } catch (err) {
     if (err instanceof BookingError) throw withStatus(res, err);
     throw err;
@@ -88,9 +158,9 @@ const create = asyncHandler(async (req, res) => {
 const mine = asyncHandler(async (req, res) => {
   const upcoming = req.query.scope !== "past";
   const now = new Date();
-  const filter = upcoming
-    ? { customer: req.user._id, status: { $in: ACTIVE_BOOKING_STATUSES }, endsAt: { $gte: now } }
-    : { customer: req.user._id, $or: [{ status: { $nin: ACTIVE_BOOKING_STATUSES } }, { endsAt: { $lt: now } }] };
+  // Live = confirmed/pending and not over, or unpaid but still holding its slot.
+  const live = [{ status: { $in: ACTIVE_BOOKING_STATUSES }, endsAt: { $gte: now } }, { status: "awaiting_payment", holdExpiresAt: { $gt: now } }];
+  const filter = upcoming ? { customer: req.user._id, $or: live } : { customer: req.user._id, $nor: live };
   const list = await Booking.find(filter)
     .sort(upcoming ? { startsAt: 1 } : { startsAt: -1 })
     .limit(upcoming ? 100 : 50)
@@ -128,14 +198,15 @@ async function ownVendorId(req, res) {
 const vendorList = asyncHandler(async (req, res) => {
   const vendorId = await ownVendorId(req, res);
   const { status, date, scope } = req.query;
-  const filter = { vendor: vendorId };
+  // Bookings nobody has paid for yet (or never paid for) are not the store's business.
+  const filter = { vendor: vendorId, status: { $ne: "awaiting_payment" }, $nor: [{ status: "expired", "payment.status": "pending" }] };
 
   if (status) {
     if (!BOOKING_STATUSES.includes(status)) {
       res.status(400);
       throw new Error("Unknown status");
     }
-    filter.status = status;
+    filter.status = status === "awaiting_payment" ? "__none__" : status;
   }
   if (date) {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(String(date))) {
@@ -192,4 +263,4 @@ const vendorSetStatus = asyncHandler(async (req, res) => {
   }
 });
 
-module.exports = { availability, create, mine, cancel, vendorList, vendorSummary, vendorSetStatus };
+module.exports = { availability, quote, create, pay, confirm, mine, cancel, vendorList, vendorSummary, vendorSetStatus };

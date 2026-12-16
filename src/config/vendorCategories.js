@@ -92,7 +92,14 @@ const VENDOR_CATEGORIES = [
     offerings: ALL,
     tags: ["Haircut", "Braiding", "Massage", "Facial", "Nails", "Barber", "Makeup artist"],
   },
-  
+  {
+    value: "gym",
+    label: "Gym & fitness",
+    icon: "dumbbell",
+    defaultOffering: "services",
+    offerings: ["services", "both"],
+    tags: ["Gym access", "Personal training", "Classes", "Yoga", "Boxing", "Swimming"],
+  },
   {
     value: "laundry",
     label: "Laundry & cleaning",
@@ -105,6 +112,11 @@ const VENDOR_CATEGORIES = [
 ];
 
 const VENDOR_TYPES = VENDOR_CATEGORIES.map((c) => c.value);
+
+// Crypto buying, selling and swapping is run by the platform itself (the Emex
+// Crypto Hub), for trust and reliability. Nobody can register a store for it.
+const CRYPTO_BLOCKED = /crypto|bitcoin|\bbtc\b|\busdt\b|\beth(ereum)?\b|forex|token\s*swap|currency\s*exchange/i;
+const CRYPTO_MESSAGE = "Crypto buying, selling and swapping is run by the Emex Crypto Hub, so it can't be set up as a store.";
 const OFFERING_VALUES = OFFERINGS.map((o) => o.value);
 
 const getCategory = (type) => VENDOR_CATEGORIES.find((c) => c.value === type) || null;
@@ -115,6 +127,7 @@ const MAX_TAG_LENGTH = 40;
 /** Trims, de-duplicates (case-insensitively) and caps a list of sub-category tags. */
 function cleanTags(input) {
   if (!Array.isArray(input)) return [];
+  if (input.some((t) => CRYPTO_BLOCKED.test(String(t ?? "")))) throw new Error(CRYPTO_MESSAGE);
   const seen = new Set();
   const out = [];
   for (const raw of input) {
@@ -134,6 +147,7 @@ function cleanTags(input) {
  * A missing offering falls back to the category's default.
  */
 function resolveBusiness(type, offering) {
+  if (CRYPTO_BLOCKED.test(String(type || ""))) throw new Error(CRYPTO_MESSAGE);
   const category = getCategory(type);
   if (!category) {
     throw new Error(`Choose a valid business type: ${VENDOR_TYPES.join(", ")}.`);
@@ -161,6 +175,8 @@ module.exports = {
   VENDOR_CATEGORIES,
   VENDOR_TYPES,
   MAX_TAGS,
+  CRYPTO_BLOCKED,
+  CRYPTO_MESSAGE,
   getCategory,
   cleanTags,
   resolveBusiness,

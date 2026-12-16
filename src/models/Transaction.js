@@ -32,6 +32,8 @@ const transactionSchema = new mongoose.Schema(
         "order_payment",
         "waybill_payment",
         "promotion_payment",
+        "booking_payment",
+        "membership_payment",
         "vendor_payout",
         "rider_payout",
         "rider_earning",

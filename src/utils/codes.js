@@ -31,6 +31,15 @@ const generateSharedCartCode = () => randomCode(12);
 /** Paystack reference for a shared-cart payment attempt (letters, digits and dashes only). */
 const generateSharedCartReference = () => `EMXSC-${crypto.randomBytes(12).toString("hex")}`;
 
+/** Paystack reference for a booking payment (letters, digits and dashes only). */
+const generateBookingReference = () => `EMXBK-${crypto.randomBytes(12).toString("hex")}`;
+
+/** Paystack reference for a membership payment. */
+const generateMembershipReference = () => `EMXMB-${crypto.randomBytes(12).toString("hex")}`;
+
+/** Crypto hub order code a customer quotes to support, e.g. "CX-7K3M9Q2T". */
+const generateCryptoOrderCode = () => `CX-${randomCode(8)}`;
+
 const normalizeCode = (value) =>
   String(value || "")
     .trim()
@@ -42,6 +51,9 @@ module.exports = {
   generateWaybillId,
   generateWaybillReference,
   generateBookingCode,
+  generateBookingReference,
+  generateMembershipReference,
+  generateCryptoOrderCode,
   generateSharedCartCode,
   generateSharedCartReference,
   normalizeCode,

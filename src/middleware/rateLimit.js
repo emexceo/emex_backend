@@ -28,6 +28,7 @@ module.exports = {
   forgotPassword: make(HOUR, 6, "Too many reset requests. Please try again in a while."),
   resetPassword: make(15 * MIN, 15, "Too many attempts. Please try again in a few minutes."),
   booking: make(HOUR, 20, "Too many booking requests. Please try again later."),
+  cryptoOrder: make(HOUR, 20, "Too many crypto requests. Try again later.", perUser),
   money: make(HOUR, 15, "Too many payout requests. Try again later."),
   placeOrder: make(10 * MIN, 30, "Too many orders. Please wait a moment."),
   waybillSubmit: make(HOUR, 10, "Too many waybill requests. Try again later."),

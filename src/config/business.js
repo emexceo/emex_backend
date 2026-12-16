@@ -74,6 +74,27 @@ module.exports = {
   SHARED_CART_TTL_HOURS: num("SHARED_CART_TTL_HOURS", 24) || 24,
   SHARED_CART_MAX_OPEN: num("SHARED_CART_MAX_OPEN", 5) || 5,
 
+
+  // --- Services & bookings --------------------------------------------------
+  // The platform keeps this share of every booking and membership payment
+  // (0.10 = 10%). It is taken from what the vendor earns; the customer pays the
+  // service price plus the payment-processing fee, never a surprise on top.
+  BOOKING_COMMISSION_RATE: Math.min(1, num("BOOKING_COMMISSION_RATE", 0.1)),
+  // A slot is held for this long while the customer is paying; after that it
+  // is released and the unpaid booking expires.
+  BOOKING_HOLD_MINS: num("BOOKING_HOLD_MINS", 15) || 15,
+  // true (default): bookings are paid online, which is how the platform's cut
+  // is collected. false keeps the old pay-at-the-store behaviour (no commission).
+  // Read on every access (not once at import) so tests and ops can flip it.
+  get BOOKING_PAYMENT_REQUIRED() {
+    return process.env.BOOKING_PAYMENT_REQUIRED !== "false";
+  },
+
+  // --- Crypto hub ------------------------------------------------------------
+  // How long a quoted rate is honoured while the customer sends their payment.
+  CRYPTO_RATE_LOCK_MINS: num("CRYPTO_RATE_LOCK_MINS", 20) || 20,
+  CRYPTO_MAX_OPEN_ORDERS_PER_USER: num("CRYPTO_MAX_OPEN_ORDERS_PER_USER", 5) || 5,
+
   // --- Cash on delivery ----------------------------------------------------
   // The checkout only offers Paystack. COD stays off unless explicitly enabled.
   ALLOW_COD: process.env.ALLOW_COD === "true",
